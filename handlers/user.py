@@ -19,9 +19,9 @@ async def start(message: types.Message):
     name = f"@{user.username}" if user.username else user.first_name
 
     text = (
-        f"{name}, приветствую!\n\n"
-        "Чтобы получить гайд —"
-        "подпишись на мой канал 👇\n\n"
+        f"{name}, привет дрищеныш!\n\n"
+        "Че захотел гайдик, чтобы накачаться?"
+        "Оформи подписоту и тогда, ты познаешь дзэн настоящего бадибилдинга👇\n\n"
         f"{CHANNEL_LINK}"
     )
 
