@@ -6,19 +6,19 @@ def start_keyboard():
     kb = InlineKeyboardBuilder()
     kb.add(
         InlineKeyboardButton(
-            text="📲 Проконсультироваться лично",
+            text="Написать лично - богу бадибилдинга 🏋️",
             url="https://t.me/pavlovfits"
         )
     )
     kb.add(
         InlineKeyboardButton(
-            text="✅ Подписался",
+            text="Подписаться ✅",
             callback_data="check_sub"
         )
     )
     kb.add(
         InlineKeyboardButton(
-            text="🎁Получить гайд",
+            text="Получить гайдик 🎁",
             callback_data="get_file"
         )
     )
