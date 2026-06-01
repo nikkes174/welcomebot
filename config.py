@@ -7,8 +7,8 @@ BOT_TOKEN = os.getenv('BOT_TOKEN')
 
 CHANNEL_USERNAME = "@test_fit"
 
-
-ADMINS = [int(os.getenv("ADMIN"))]
+admin_env = os.getenv("ADMIN", "")
+ADMINS = [int(admin_id.strip()) for admin_id in admin_env.split(",") if admin_id.strip()]
 
 CHANNEL_ID = -1003859908342
 STORAGE_FILE = "storage.json"
