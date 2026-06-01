@@ -37,12 +37,7 @@ async def on_startup(bot: Bot, admin_ids: list[int]):
         menu_button=MenuButtonCommands()
     )
 
-    # Уведомление админам
-    for admin_id in admin_ids:
-        try:
-            await bot.send_message(admin_id, "🚀 Бот запущен")
-        except Exception:
-            pass
+
 
 async def main():
     bot = Bot(token=BOT_TOKEN)
