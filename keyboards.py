@@ -6,7 +6,7 @@ def start_keyboard():
     kb = InlineKeyboardBuilder()
     kb.add(
         InlineKeyboardButton(
-            text="Написать лично - богу бадибилдинга 🏋️",
+            text="Хочу личную консультацию 💪🏻",
             url="https://t.me/pavlovfits"
         )
     )
