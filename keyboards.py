@@ -2,7 +2,7 @@ from typing import Optional
 
 from aiogram.types import InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from service.protocol_storage import list_protocols
+from service.protocol_storage import PROTOCOL_NAMES, list_protocols
 
 
 def start_keyboard():
@@ -21,6 +21,7 @@ def start_keyboard():
         InlineKeyboardButton(
             text="Мои группы",
             callback_data="my_groups",
+            icon_custom_emoji_id="5242409224339725159",
         )
     )
 
@@ -69,32 +70,41 @@ async def protocols_keyboard():
 
     kb.add(
         InlineKeyboardButton(
-            text=f"Спина | {format_protocol_price(prices.get('back'))}",
-            callback_data="protocol_back"
+            text=(
+                f"{PROTOCOL_NAMES['back']} | "
+                f"{format_protocol_price(prices.get('back'))}"
+            ),
+            callback_data="protocol_back",
         )
     )
 
     kb.add(
         InlineKeyboardButton(
             text=(
-                f"Плечи | "
+                f"{PROTOCOL_NAMES['shoulders']} | "
                 f"{format_protocol_price(prices.get('shoulders'))}"
             ),
-            callback_data="protocol_shoulders"
+            callback_data="protocol_shoulders",
         )
     )
 
     kb.add(
         InlineKeyboardButton(
-            text=f"Руки | {format_protocol_price(prices.get('arms'))}",
-            callback_data="protocol_arms"
+            text=(
+                f"{PROTOCOL_NAMES['arms']} | "
+                f"{format_protocol_price(prices.get('arms'))}"
+            ),
+            callback_data="protocol_arms",
         )
     )
 
     kb.add(
         InlineKeyboardButton(
-            text=f"Купить все | {format_protocol_price(prices.get('all'))}",
-            callback_data="protocol_all"
+            text=(
+                f"{PROTOCOL_NAMES['all']} | "
+                f"{format_protocol_price(prices.get('all'))}"
+            ),
+            callback_data="protocol_all",
         )
     )
 
@@ -119,8 +129,10 @@ def protocol_detail_keyboard(
     elif can_pay:
         kb.add(
             InlineKeyboardButton(
-                text="💳 Оплатить",
+                text="Оплатить",
                 callback_data=f"protocol_pay:{protocol_code}",
+                style="success",
+                icon_custom_emoji_id="5242609103527746759",
             )
         )
     kb.add(
@@ -137,8 +149,10 @@ def payment_confirmation_keyboard(confirmation_url: str):
     kb = InlineKeyboardBuilder()
     kb.add(
         InlineKeyboardButton(
-            text="Перейти к оплате через СБП",
+            text="Перейти к оплате",
             url=confirmation_url,
+            style="success",
+            icon_custom_emoji_id="5242609103527746759",
         )
     )
     kb.add(
@@ -167,10 +181,10 @@ def group_invite_keyboard(groups: list[dict]):
 def admin_keyboard():
     kb = InlineKeyboardBuilder()
     for text, callback_data in (
-        ("Спина", "admin_protocol:back"),
-        ("Плечи", "admin_protocol:shoulders"),
-        ("Руки", "admin_protocol:arms"),
-        ("Купить все", "admin_protocol:all"),
+        (PROTOCOL_NAMES["back"], "admin_protocol:back"),
+        (PROTOCOL_NAMES["shoulders"], "admin_protocol:shoulders"),
+        (PROTOCOL_NAMES["arms"], "admin_protocol:arms"),
+        (PROTOCOL_NAMES["all"], "admin_protocol:all"),
         ("Управление гайдом", "admin_guide"),
     ):
         kb.add(

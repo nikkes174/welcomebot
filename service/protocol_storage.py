@@ -8,10 +8,10 @@ from config import PROTOCOL_DB_PATH
 
 
 PROTOCOL_NAMES = {
-    "back": "Спина",
-    "shoulders": "Плечи",
-    "arms": "Руки",
-    "all": "Купить все",
+    "back": "BACK PROTOCOL",
+    "shoulders": "DELTS PROTOCOL",
+    "arms": "ARMS PROTOCOL",
+    "all": "Купить всё",
 }
 INDIVIDUAL_PROTOCOL_CODES = ("back", "shoulders", "arms")
 PROTOCOL_CODES = (*INDIVIDUAL_PROTOCOL_CODES, "all")

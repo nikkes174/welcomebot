@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from typing import Optional
 
@@ -33,8 +34,11 @@ INVITE_LINK_INVALID_MARKERS = (
     "invite link has expired",
     "invite link expired",
 )
+GROUP_TITLE_CACHE_TTL_SECONDS = 15 * 60
 
 invite_link_locks = defaultdict(asyncio.Lock)
+group_title_locks = defaultdict(asyncio.Lock)
+group_title_cache: dict[int, tuple[str, float]] = {}
 
 
 def configured_groups() -> list[dict]:
@@ -55,6 +59,73 @@ def protocol_codes_for_chat(chat_id: int) -> tuple[str, ...]:
         for code in INDIVIDUAL_PROTOCOL_CODES
         if GROUP_CHAT_IDS.get(code) == chat_id
     )
+
+
+async def get_group_title(bot: Bot, protocol_code: str) -> Optional[str]:
+    if protocol_code not in GROUP_CHAT_IDS:
+        raise ValueError("Unknown group protocol")
+    chat_id = GROUP_CHAT_IDS[protocol_code]
+    if chat_id is None:
+        return None
+
+    fallback_title = PROTOCOL_NAMES[protocol_code]
+    cached = group_title_cache.get(chat_id)
+    now = time.monotonic()
+    if (
+        cached is not None
+        and now - cached[1] < GROUP_TITLE_CACHE_TTL_SECONDS
+    ):
+        return cached[0]
+
+    async with group_title_locks[chat_id]:
+        cached = group_title_cache.get(chat_id)
+        now = time.monotonic()
+        if (
+            cached is not None
+            and now - cached[1] < GROUP_TITLE_CACHE_TTL_SECONDS
+        ):
+            return cached[0]
+
+        try:
+            chat = await bot.get_chat(chat_id)
+            group_title = getattr(chat, "title", None)
+            if isinstance(group_title, str) and group_title.strip():
+                title = group_title.strip()
+                group_title_cache[chat_id] = (title, time.monotonic())
+                return title
+        except Exception:
+            logging.warning(
+                "Could not refresh group title for protocol %s; using the "
+                "last known title or its fallback.",
+                protocol_code,
+                exc_info=True,
+            )
+
+        title = cached[0] if cached is not None else fallback_title
+        group_title_cache[chat_id] = (title, time.monotonic())
+        return title
+
+
+async def get_configured_group_titles(
+    bot: Bot,
+    protocol_codes: Optional[tuple[str, ...]] = None,
+) -> dict[str, str]:
+    codes = (
+        INDIVIDUAL_PROTOCOL_CODES
+        if protocol_codes is None
+        else protocol_codes
+    )
+    configured_codes = tuple(
+        code for code in codes if GROUP_CHAT_IDS.get(code) is not None
+    )
+    titles = await asyncio.gather(
+        *(get_group_title(bot, code) for code in configured_codes)
+    )
+    return {
+        code: title
+        for code, title in zip(configured_codes, titles)
+        if title is not None
+    }
 
 
 async def get_user_purchased_protocols(user_id: int) -> tuple[str, ...]:
@@ -153,7 +224,12 @@ async def create_user_invite_links(
     purchased_codes: tuple[str, ...],
 ) -> list[dict]:
     result = []
-    for group in configured_groups_for_purchases(purchased_codes):
+    groups = configured_groups_for_purchases(purchased_codes)
+    titles = await get_configured_group_titles(
+        bot,
+        tuple(group["protocol_code"] for group in groups),
+    )
+    for group in groups:
         try:
             invite_link = await get_or_create_invite_link(
                 bot,
@@ -169,6 +245,10 @@ async def create_user_invite_links(
             result.append(
                 {
                     **group,
+                    "name": titles.get(
+                        group["protocol_code"],
+                        PROTOCOL_NAMES[group["protocol_code"]],
+                    ),
                     "invite_link": invite_link,
                 }
             )

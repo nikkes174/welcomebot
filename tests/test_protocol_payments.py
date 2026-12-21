@@ -7,13 +7,14 @@ from unittest.mock import AsyncMock, patch
 
 from service import payment_storage
 from service.payment import (
-    DELIVERY_SUCCESS_TEXT,
     PaymentAlreadyPurchased,
     PaymentUnavailable,
     PaymentService,
+    delivery_success_text,
 )
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
+    PROTOCOL_NAMES,
     get_protocol,
     get_protocol_materials,
     initialize_protocol_storage,
@@ -146,6 +147,11 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(order["currency"], "RUB")
             payload, _ = self.provider.create_calls[-1]
             self.assertEqual(payload["payment_method_data"], {"type": "sbp"})
+            self.assertEqual(
+                payload["description"],
+                f"Протокол «{PROTOCOL_NAMES[code]}»",
+            )
+            self.assertIn(PROTOCOL_NAMES[code], delivery_success_text(code))
             self.assertTrue(payload["capture"])
             self.assertEqual(
                 payload["confirmation"]["return_url"],
@@ -163,6 +169,15 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
     async def test_bundle_grants_and_delivers_protocols_in_fixed_order(self):
         order = await self.service.create_payment(200, "all")
         self.assertEqual(order["amount_rub"], 4990)
+        self.assertEqual(
+            self.provider.create_calls[-1][0]["description"],
+            f"Протокол «{PROTOCOL_NAMES['all']}»",
+        )
+        for code in INDIVIDUAL_PROTOCOL_CODES:
+            self.assertIn(
+                PROTOCOL_NAMES[code],
+                delivery_success_text("all"),
+            )
         self.assertEqual(
             list(order["materials"]),
             list(INDIVIDUAL_PROTOCOL_CODES),
@@ -422,7 +437,10 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             await restarted_service.recover_pending_payments(bot)
             await self._wait_for_service_tasks(restarted_service)
             self.assertTrue(await restarted_service.has_access(700, "back"))
-            bot.send_message.assert_any_await(700, DELIVERY_SUCCESS_TEXT)
+            bot.send_message.assert_any_await(
+                700,
+                delivery_success_text("back"),
+            )
             bot.send_document.assert_awaited_once()
         finally:
             await restarted_service.stop()

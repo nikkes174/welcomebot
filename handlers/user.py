@@ -12,6 +12,7 @@ from keyboards import (
     protocol_detail_keyboard,
     payment_confirmation_keyboard,
 )
+from service.group_access import get_configured_group_titles
 from service.payment import (
     PaymentAlreadyPurchased,
     PaymentNeedsReview,
@@ -30,6 +31,79 @@ from service.subscription import is_subscribed
 router = Router()
 
 
+def _product_description(
+    protocol_code: str,
+    price_rub: int | None,
+    group_titles: dict[str, str],
+) -> str:
+    price = (
+        format_protocol_price(price_rub)
+        if type(price_rub) is int and price_rub > 0
+        else "не установлена"
+    )
+
+    if protocol_code == "all":
+        lines = [
+            "<b>Полный комплект интенсивов</b>",
+            "",
+            "После успешной оплаты вы получите:",
+            "",
+            (
+                "• Тренировочный интенсив "
+                f"{PROTOCOL_NAMES['back']}."
+            ),
+            (
+                "• Тренировочный интенсив "
+                f"{PROTOCOL_NAMES['shoulders']}."
+            ),
+            (
+                "• Тренировочный интенсив "
+                f"{PROTOCOL_NAMES['arms']}."
+            ),
+            "• Файл с рекомендациями по питанию.",
+        ]
+        configured_titles = [
+            group_titles[code]
+            for code in INDIVIDUAL_PROTOCOL_CODES
+            if code in group_titles
+        ]
+        if configured_titles:
+            heading = (
+                "А также доступ ко всем трём закрытым группам:"
+                if len(configured_titles) == len(INDIVIDUAL_PROTOCOL_CODES)
+                else "А также доступ к закрытым группам:"
+            )
+            lines.extend(
+                [
+                    "",
+                    heading,
+                    *(
+                        f"• {escape(title)}"
+                        for title in configured_titles
+                    ),
+                ]
+            )
+        lines.extend(["", f"<b>Стоимость комплекта: {price}</b>"])
+        return "\n".join(lines)
+
+    protocol_name = PROTOCOL_NAMES[protocol_code]
+    lines = [
+        f"<b>{protocol_name}</b>",
+        "",
+        "После успешной оплаты вы получите:",
+        "",
+        f"• Файл с тренировочным интенсивом {protocol_name}.",
+        "• Файл с рекомендациями по питанию.",
+    ]
+    if protocol_code in group_titles:
+        lines.append(
+            "• Доступ к закрытой группе "
+            f"«{escape(group_titles[protocol_code])}»."
+        )
+    lines.extend(["", f"<b>Стоимость: {price}</b>"])
+    return "\n".join(lines)
+
+
 @router.message(F.text == "/start")
 async def start(message: types.Message):
     user = message.from_user
@@ -42,8 +116,9 @@ async def start(message: types.Message):
         f'{name}, привет! '
         '<tg-emoji emoji-id="5309882984466228650">👋</tg-emoji>\n\n'
 
-        'В боте ты можешь приобрести протоколы по тренировкам '
-        'на твои обожаемые спину, плечи и руки '
+        f"В боте ты можешь приобрести интенсивы "
+        f"{PROTOCOL_NAMES['back']}, {PROTOCOL_NAMES['shoulders']} "
+        f"и {PROTOCOL_NAMES['arms']} "
         '<tg-emoji emoji-id="5287537811518399157">💪</tg-emoji>\n\n'
 
         'А также забрать подарок лично от меня.\n'
@@ -64,7 +139,7 @@ async def buy_protocol(callback: types.CallbackQuery):
     await callback.answer()
 
     await callback.message.answer(
-        "Выбери для себя интересующий протокол",
+        "Выбери интересующий интенсив.",
         reply_markup=await protocols_keyboard()
     )
 
@@ -82,9 +157,20 @@ async def select_protocol(callback: types.CallbackQuery):
     protocol_code = callback.data.removeprefix("protocol_")
     protocol = await get_protocol(protocol_code)
     if protocol is None:
-        await callback.message.answer("Этот протокол сейчас недоступен.")
+        await callback.message.answer(
+            f"Интенсив «{PROTOCOL_NAMES[protocol_code]}» сейчас недоступен."
+        )
         return
 
+    group_codes = (
+        INDIVIDUAL_PROTOCOL_CODES
+        if protocol_code == "all"
+        else (protocol_code,)
+    )
+    group_titles = await get_configured_group_titles(
+        callback.bot,
+        group_codes,
+    )
     owned = await payment_service.has_access(
         callback.from_user.id,
         protocol_code,
@@ -102,35 +188,29 @@ async def select_protocol(callback: types.CallbackQuery):
         type(protocol["price_rub"]) is int
         and protocol["price_rub"] > 0
     )
-    price_text = (
-        format_protocol_price(protocol["price_rub"])
-        if price_available
-        else "не установлена"
+    description = _product_description(
+        protocol_code,
+        protocol["price_rub"],
+        group_titles,
     )
-
-    lines = [
-        f"Протокол: {PROTOCOL_NAMES[protocol_code]}",
-        f"Стоимость: {price_text}",
-        "",
-    ]
     if owned:
-        lines.append(
-            "Ты уже приобрёл этот протокол. "
+        description += (
+            "\n\nТы уже приобрёл этот интенсив. "
             "Можно получить материалы ещё раз без оплаты."
         )
     elif not price_available:
-        lines.append("Покупка пока недоступна: цена ещё не установлена.")
-    elif not materials_available:
-        lines.append(
-            "Покупка пока недоступна: необходимые материалы ещё не загружены."
+        description += (
+            "\n\nПокупка пока недоступна: цена ещё не установлена."
         )
-    else:
-        lines.append(
-            "После успешной оплаты материалы будут выданы автоматически."
+    elif not materials_available:
+        description += (
+            "\n\nПокупка пока недоступна: необходимые материалы ещё не "
+            "загружены."
         )
 
     await callback.message.answer(
-        "\n".join(lines),
+        description,
+        parse_mode="HTML",
         reply_markup=protocol_detail_keyboard(
             protocol_code,
             can_pay=price_available and materials_available and not owned,
@@ -143,7 +223,7 @@ async def select_protocol(callback: types.CallbackQuery):
 async def show_protocol_menu(callback: types.CallbackQuery):
     await callback.answer()
     await callback.message.answer(
-        "Выбери для себя интересующий протокол",
+        "Выбери интересующий интенсив.",
         reply_markup=await protocols_keyboard(),
     )
 
@@ -169,7 +249,8 @@ async def start_protocol_payment(callback: types.CallbackQuery):
         )
     except PaymentAlreadyPurchased:
         await callback.message.answer(
-            "Этот протокол уже приобретён. Можно получить материалы ещё раз.",
+            f"Интенсив «{PROTOCOL_NAMES[protocol_code]}» уже приобретён. "
+            "Можно получить материалы ещё раз.",
             reply_markup=protocol_detail_keyboard(
                 protocol_code,
                 can_pay=False,
@@ -213,14 +294,16 @@ async def start_protocol_payment(callback: types.CallbackQuery):
     confirmation_url = order.get("confirmation_url")
     if not confirmation_url:
         await callback.message.answer(
-            "Платёж создан и проверяется. Ссылка появится после ответа "
+            f"Платёж для интенсива «{PROTOCOL_NAMES[protocol_code]}» "
+            "создан и проверяется. Ссылка появится после ответа "
             "платёжной системы; повторное списание не создавалось."
         )
         return
 
     await callback.message.answer(
+        f"Интенсив: {PROTOCOL_NAMES[protocol_code]}\n"
         f"Стоимость заказа: {format_protocol_price(order['amount_rub'])}\n\n"
-        "Для оплаты через СБП нажми кнопку ниже. Материалы будут выданы "
+        "Нажми кнопку ниже, чтобы перейти к оплате. Материалы будут выданы "
         "после серверного подтверждения платежа.",
         reply_markup=payment_confirmation_keyboard(confirmation_url),
     )
@@ -246,12 +329,13 @@ async def redeliver_protocol(callback: types.CallbackQuery):
     )
     if delivery is None:
         await callback.message.answer(
-            "Покупка этого протокола не найдена.",
+            f"Покупка интенсива «{PROTOCOL_NAMES[protocol_code]}» не найдена.",
             reply_markup=await protocols_keyboard(),
         )
         return
     await callback.message.answer(
-        "Повторно отправляю материалы приобретённого протокола."
+        f"Повторно отправляю материалы интенсива "
+        f"«{PROTOCOL_NAMES[protocol_code]}»."
     )
 
 

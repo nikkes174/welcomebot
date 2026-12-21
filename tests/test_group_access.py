@@ -19,12 +19,15 @@ from service import payment_storage
 from service.group_access import (
     GROUP_ACCESS_MESSAGE,
     GROUP_CHAT_IDS,
+    GROUP_TITLE_CACHE_TTL_SECONDS,
     check_group_permissions,
+    get_group_title,
     get_or_create_invite_link,
     get_user_purchased_protocols,
     send_group_access_message,
 )
-from service.payment import DELIVERY_SUCCESS_TEXT, PaymentService
+from service import group_access
+from service.payment import PaymentService, delivery_success_text
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     initialize_protocol_storage,
@@ -36,9 +39,27 @@ GROUP_IDS = {
     "shoulders": -1002222222222,
     "arms": -1003333333333,
 }
+GROUP_TITLES = {
+    "back": "Back Group",
+    "shoulders": "Delts Group",
+    "arms": "Arms Group",
+}
 
 
-def fake_bot():
+def fake_bot(group_titles=None):
+    group_titles = group_titles or GROUP_TITLES
+
+    def get_chat(chat_id):
+        protocol_code = next(
+            code
+            for code, configured_id in GROUP_IDS.items()
+            if configured_id == chat_id
+        )
+        return SimpleNamespace(
+            type="supergroup",
+            title=group_titles.get(protocol_code),
+        )
+
     return SimpleNamespace(
         create_chat_invite_link=AsyncMock(
             return_value=SimpleNamespace(
@@ -54,9 +75,7 @@ def fake_bot():
         approve_chat_join_request=AsyncMock(),
         decline_chat_join_request=AsyncMock(),
         get_me=AsyncMock(return_value=SimpleNamespace(id=777)),
-        get_chat=AsyncMock(
-            return_value=SimpleNamespace(type="supergroup")
-        ),
+        get_chat=AsyncMock(side_effect=get_chat),
         get_chat_member=AsyncMock(
             return_value=SimpleNamespace(
                 status="administrator",
@@ -88,10 +107,12 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
         await payment_storage.initialize_payment_storage()
         self.original_group_ids = dict(GROUP_CHAT_IDS)
         GROUP_CHAT_IDS.update(GROUP_IDS)
+        group_access.group_title_cache.clear()
 
     async def asyncTearDown(self):
         GROUP_CHAT_IDS.clear()
         GROUP_CHAT_IDS.update(self.original_group_ids)
+        group_access.group_title_cache.clear()
         if self.previous_db_path is None:
             os.environ.pop("PROTOCOL_DB_PATH", None)
         else:
@@ -253,13 +274,13 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second, first)
         bot.create_chat_invite_link.assert_awaited_once_with(
             chat_id=GROUP_IDS["back"],
-            name="Протокол: Спина",
+            name="Протокол: BACK PROTOCOL",
             creates_join_request=True,
         )
         bot.edit_chat_invite_link.assert_awaited_once_with(
             chat_id=GROUP_IDS["back"],
             invite_link=first,
-            name="Протокол: Спина",
+            name="Протокол: BACK PROTOCOL",
             creates_join_request=True,
         )
 
@@ -363,8 +384,8 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             labels,
             [
-                "Вступить в группу — Спина",
-                "Вступить в группу — Руки",
+                "Вступить в группу — Back Group",
+                "Вступить в группу — Arms Group",
             ],
         )
         self.assertEqual(bot.create_chat_invite_link.await_count, 2)
@@ -389,7 +410,7 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
         ].inline_keyboard
         self.assertEqual(
             [button.text for row in buttons for button in row],
-            ["Вступить в группу — Руки"],
+            ["Вступить в группу — Arms Group"],
         )
         self.assertEqual(bot.create_chat_invite_link.await_count, 1)
 
@@ -433,6 +454,54 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
                 -1001234567890,
             )
 
+    async def test_group_title_is_cached_between_product_opens(self):
+        bot = fake_bot()
+
+        self.assertEqual(await get_group_title(bot, "back"), "Back Group")
+        self.assertEqual(await get_group_title(bot, "back"), "Back Group")
+
+        bot.get_chat.assert_awaited_once_with(GROUP_IDS["back"])
+
+    async def test_group_title_cache_refreshes_after_ttl(self):
+        group_access.group_title_cache[GROUP_IDS["back"]] = (
+            "Old Back Group",
+            group_access.time.monotonic()
+            - GROUP_TITLE_CACHE_TTL_SECONDS
+            - 1,
+        )
+        bot = fake_bot({"back": "Renamed Back Group"})
+
+        title = await get_group_title(bot, "back")
+
+        self.assertEqual(title, "Renamed Back Group")
+        bot.get_chat.assert_awaited_once_with(GROUP_IDS["back"])
+
+    async def test_group_title_api_failure_uses_last_known_title(self):
+        group_access.group_title_cache[GROUP_IDS["back"]] = (
+            "Last Known Back Group",
+            group_access.time.monotonic()
+            - GROUP_TITLE_CACHE_TTL_SECONDS
+            - 1,
+        )
+        bot = fake_bot()
+        bot.get_chat = AsyncMock(side_effect=RuntimeError("Telegram offline"))
+
+        with self.assertLogs(level="WARNING"):
+            title = await get_group_title(bot, "back")
+
+        self.assertEqual(title, "Last Known Back Group")
+
+    async def test_group_title_failure_without_cache_uses_english_fallback(
+        self,
+    ):
+        bot = fake_bot()
+        bot.get_chat = AsyncMock(side_effect=RuntimeError("Telegram offline"))
+
+        with self.assertLogs(level="WARNING"):
+            title = await get_group_title(bot, "shoulders")
+
+        self.assertEqual(title, "DELTS PROTOCOL")
+
     async def test_main_menu_access_buttons_include_only_purchased_groups(self):
         await self._record_paid_purchase(909, "all")
         bot = fake_bot()
@@ -448,9 +517,9 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
                 for button in row
             ],
             [
-                "Вступить в группу — Спина",
-                "Вступить в группу — Плечи",
-                "Вступить в группу — Руки",
+                "Вступить в группу — Back Group",
+                "Вступить в группу — Delts Group",
+                "Вступить в группу — Arms Group",
             ],
         )
         self.assertEqual(bot.create_chat_invite_link.await_count, 3)
@@ -476,7 +545,7 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.send_message.await_count, 2)
             self.assertEqual(
                 bot.send_message.await_args_list[0].args[1],
-                DELIVERY_SUCCESS_TEXT,
+                delivery_success_text("back"),
             )
             self.assertEqual(
                 bot.send_message.await_args_list[1].kwargs["text"],

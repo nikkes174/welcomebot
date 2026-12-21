@@ -4,18 +4,25 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from aiogram.types import MessageEntity
 
+import service.group_access as group_access
 import handlers.admin as admin_handlers
 import handlers.user as user_handlers
 import service.file_storage as file_storage
 import service.payment_storage as payment_storage
 from handlers.user import buy_protocol, select_protocol
-from keyboards import protocols_keyboard
+from keyboards import (
+    payment_confirmation_keyboard,
+    protocol_detail_keyboard,
+    protocols_keyboard,
+    start_keyboard,
+)
 from service.protocol_materials import extract_material
 from service.protocol_storage import (
+    PROTOCOL_NAMES,
     get_bundle_materials,
     get_protocol,
     get_protocol_materials,
@@ -135,7 +142,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             await admin_handlers.admin_panel(partial_menu, MemoryState())
         self.assertRegex(
             partial_menu.answer.await_args.args[0],
-            r"Купить все\nЦена: Не установлена\nМатериалов: 1\n"
+            r"Купить всё\nЦена: Не установлена\nМатериалов: 1\n"
             r"Статус: не заполнен",
         )
 
@@ -152,7 +159,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             await admin_handlers.admin_panel(complete_menu, MemoryState())
         self.assertRegex(
             complete_menu.answer.await_args.args[0],
-            r"Купить все\nЦена: Не установлена\nМатериалов: 3\n"
+            r"Купить всё\nЦена: Не установлена\nМатериалов: 3\n"
             r"Статус: заполнен",
         )
 
@@ -175,7 +182,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_client_keyboard_uses_fresh_prices(self):
         unpriced = await protocols_keyboard()
-        self.assertEqual(unpriced.inline_keyboard[0][0].text, "Спина | Цена")
+        self.assertEqual(
+            unpriced.inline_keyboard[0][0].text,
+            "BACK PROTOCOL | Цена",
+        )
         await set_protocol_price("back", 1590)
         await set_protocol_price("shoulders", 1590)
         await set_protocol_price("arms", 990)
@@ -186,10 +196,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [button.text for button in buttons],
             [
-                "Спина | 1 590 ₽",
-                "Плечи | 1 590 ₽",
-                "Руки | 990 ₽",
-                "Купить все | 3 490 ₽",
+                "BACK PROTOCOL | 1 590 ₽",
+                "DELTS PROTOCOL | 1 590 ₽",
+                "ARMS PROTOCOL | 990 ₽",
+                "Купить всё | 3 490 ₽",
             ],
         )
         self.assertEqual(
@@ -209,7 +219,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         callback.answer.assert_awaited_once_with()
         message.answer.assert_awaited_once()
         self.assertIn(
-            "Спина | 1 590 ₽",
+            "BACK PROTOCOL | 1 590 ₽",
             [
                 button.text
                 for row in message.answer.await_args.kwargs[
@@ -222,7 +232,39 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         refreshed = await protocols_keyboard()
         self.assertEqual(
             refreshed.inline_keyboard[0][0].text,
-            "Спина | 1 990 ₽",
+            "BACK PROTOCOL | 1 990 ₽",
+        )
+
+    async def test_payment_buttons_use_green_style_and_custom_emoji(self):
+        payment_buttons = [
+            protocol_detail_keyboard("back", can_pay=True).inline_keyboard[0][0],
+            payment_confirmation_keyboard(
+                "https://pay.example/order-1"
+            ).inline_keyboard[0][0],
+        ]
+
+        self.assertEqual(
+            [button.text for button in payment_buttons],
+            ["Оплатить", "Перейти к оплате"],
+        )
+        for button in payment_buttons:
+            self.assertEqual(button.style, "success")
+            self.assertEqual(
+                button.icon_custom_emoji_id,
+                "5242609103527746759",
+            )
+            self.assertFalse(any(char in button.text for char in "💳💰✅"))
+
+        my_groups = next(
+            button
+            for row in start_keyboard().inline_keyboard
+            for button in row
+            if button.callback_data == "my_groups"
+        )
+        self.assertEqual(my_groups.text, "Мои группы")
+        self.assertEqual(
+            my_groups.icon_custom_emoji_id,
+            "5242409224339725159",
         )
 
     async def test_invalid_price_does_not_replace_existing_value(self):
@@ -294,7 +336,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3 490 ₽", message.answer.await_args.args[0])
         self.assertEqual(message.answer.await_count, 2)
         self.assertIn(
-            "Протокол: Купить все",
+            "Интенсив: Купить всё",
             message.answer.await_args_list[1].args[0],
         )
         self.assertIn("Цена: 3 490 ₽", message.answer.await_args_list[1].args[0])
@@ -670,8 +712,12 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             callback.answer.assert_awaited_once_with()
             message.answer.assert_awaited_once()
             self.assertIn(
-                "После успешной оплаты материалы будут выданы автоматически.",
+                "После успешной оплаты вы получите:",
                 message.answer.await_args.args[0],
+            )
+            self.assertEqual(
+                message.answer.await_args.kwargs["parse_mode"],
+                "HTML",
             )
             buttons = [
                 button
@@ -684,6 +730,133 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 f"protocol_pay:{protocol_code.removeprefix('protocol_')}",
                 [button.callback_data for button in buttons],
             )
+
+    async def test_product_descriptions_use_group_titles_and_database_prices(
+        self,
+    ):
+        group_ids = {
+            "back": -1009000000001,
+            "shoulders": -1009000000002,
+            "arms": -1009000000003,
+        }
+        titles = {
+            group_ids["back"]: "Back <Members> & Friends",
+            group_ids["shoulders"]: "Delts Club",
+            group_ids["arms"]: "Arms Club",
+        }
+        bot = SimpleNamespace(
+            get_chat=AsyncMock(
+                side_effect=lambda chat_id: SimpleNamespace(
+                    title=titles[chat_id]
+                )
+            )
+        )
+        group_access.group_title_cache.clear()
+        with patch.dict(group_access.GROUP_CHAT_IDS, group_ids):
+            try:
+                for code in ("back", "shoulders", "arms"):
+                    await set_protocol_price(code, 1590)
+                    await replace_protocol_materials(
+                        code,
+                        [{"type": "text", "text": code, "entities": []}],
+                    )
+                await set_protocol_price("all", 3490)
+
+                expected = {
+                    "back": (
+                        "<b>BACK PROTOCOL</b>\n\n"
+                        "После успешной оплаты вы получите:\n\n"
+                        "• Файл с тренировочным интенсивом BACK PROTOCOL.\n"
+                        "• Файл с рекомендациями по питанию.\n"
+                        "• Доступ к закрытой группе "
+                        "«Back &lt;Members&gt; &amp; Friends».\n\n"
+                        "<b>Стоимость: 1 590 ₽</b>"
+                    ),
+                    "shoulders": (
+                        "<b>DELTS PROTOCOL</b>\n\n"
+                        "После успешной оплаты вы получите:\n\n"
+                        "• Файл с тренировочным интенсивом DELTS PROTOCOL.\n"
+                        "• Файл с рекомендациями по питанию.\n"
+                        "• Доступ к закрытой группе «Delts Club».\n\n"
+                        "<b>Стоимость: 1 590 ₽</b>"
+                    ),
+                    "arms": (
+                        "<b>ARMS PROTOCOL</b>\n\n"
+                        "После успешной оплаты вы получите:\n\n"
+                        "• Файл с тренировочным интенсивом ARMS PROTOCOL.\n"
+                        "• Файл с рекомендациями по питанию.\n"
+                        "• Доступ к закрытой группе «Arms Club».\n\n"
+                        "<b>Стоимость: 1 590 ₽</b>"
+                    ),
+                    "all": (
+                        "<b>Полный комплект интенсивов</b>\n\n"
+                        "После успешной оплаты вы получите:\n\n"
+                        "• Тренировочный интенсив BACK PROTOCOL.\n"
+                        "• Тренировочный интенсив DELTS PROTOCOL.\n"
+                        "• Тренировочный интенсив ARMS PROTOCOL.\n"
+                        "• Файл с рекомендациями по питанию.\n\n"
+                        "А также доступ ко всем трём закрытым группам:\n"
+                        "• Back &lt;Members&gt; &amp; Friends\n"
+                        "• Delts Club\n"
+                        "• Arms Club\n\n"
+                        "<b>Стоимость комплекта: 3 490 ₽</b>"
+                    ),
+                }
+                for code in ("back", "shoulders", "arms", "all"):
+                    message = fake_message()
+                    callback = fake_callback(
+                        f"protocol_{code}",
+                        message=message,
+                        bot=bot,
+                    )
+                    await select_protocol(callback)
+                    self.assertEqual(
+                        message.answer.await_args.args[0],
+                        expected[code],
+                    )
+                    self.assertEqual(
+                        message.answer.await_args.kwargs["parse_mode"],
+                        "HTML",
+                    )
+
+                bot.get_chat.assert_has_awaits(
+                    [
+                        call(group_ids["back"]),
+                        call(group_ids["shoulders"]),
+                        call(group_ids["arms"]),
+                    ]
+                )
+                self.assertEqual(bot.get_chat.await_count, 3)
+            finally:
+                group_access.group_title_cache.clear()
+
+    async def test_product_description_omits_unconfigured_group_access(self):
+        with patch.dict(
+            group_access.GROUP_CHAT_IDS,
+            {"back": None, "shoulders": None, "arms": None},
+        ):
+            await set_protocol_price("back", 1000)
+            await replace_protocol_materials(
+                "back",
+                [{"type": "text", "text": "back", "entities": []}],
+            )
+            message = fake_message()
+            callback = fake_callback("protocol_back", message=message)
+            await select_protocol(callback)
+            bundle_message = fake_message()
+            bundle_callback = fake_callback(
+                "protocol_all",
+                message=bundle_message,
+            )
+            await select_protocol(bundle_callback)
+
+        description = message.answer.await_args.args[0]
+        self.assertIn("<b>BACK PROTOCOL</b>", description)
+        self.assertNotIn("закрытой группе", description)
+        self.assertNotIn(
+            "А также доступ к закрытым группам",
+            bundle_message.answer.await_args.args[0],
+        )
 
     async def test_payment_callback_uses_provider_confirmation_url(self):
         message = fake_message()
@@ -706,7 +879,15 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         create_payment.assert_awaited_once_with(1001, "back", callback.bot)
         callback.answer.assert_awaited_once_with()
         message.answer.assert_awaited_once()
-        self.assertIn("Стоимость заказа: 1 234 ₽", message.answer.await_args.args[0])
+        self.assertIn(
+            "Интенсив: BACK PROTOCOL",
+            message.answer.await_args.args[0],
+        )
+        self.assertIn(
+            "Стоимость заказа: 1 234 ₽",
+            message.answer.await_args.args[0],
+        )
+        self.assertNotIn("СБП", message.answer.await_args.args[0])
         buttons = [
             button
             for row in message.answer.await_args.kwargs[
@@ -717,6 +898,11 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             buttons[0].url,
             "https://pay.example/order-1",
+        )
+        self.assertEqual(buttons[0].style, "success")
+        self.assertEqual(
+            buttons[0].icon_custom_emoji_id,
+            "5242609103527746759",
         )
 
     async def test_protocol_without_price_or_materials_has_no_pay_button(self):

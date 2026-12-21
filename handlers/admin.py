@@ -133,7 +133,7 @@ async def _show_protocol_menu(message: types.Message):
         status = "заполнен" if is_ready else "не заполнен"
         lines.extend(
             (
-                protocol["name"],
+                PROTOCOL_NAMES[code],
                 f"Цена: {_admin_price(protocol['price_rub'])}",
                 f"Материалов: {count}",
                 f"Статус: {status}",
@@ -154,7 +154,7 @@ async def _show_protocol(message: types.Message, code: str):
 
     materials = await get_protocol_materials(code)
     await message.answer(
-        f"Протокол: {protocol['name']}\n\n"
+        f"Интенсив: {PROTOCOL_NAMES[code]}\n\n"
         f"Цена: {_admin_price(protocol['price_rub'])}\n"
         f"Материалов: {len(materials)}",
         reply_markup=protocol_admin_keyboard(code),
@@ -586,7 +586,7 @@ async def start_protocol_price(
             price_id=price_id,
         )
     await callback.message.answer(
-        f"Введите стоимость протокола «{protocol['name']}» в рублях.\n"
+        f"Введите стоимость интенсива «{PROTOCOL_NAMES[code]}» в рублях.\n"
         f"Текущая цена: {_admin_price(protocol['price_rub'])}",
         reply_markup=protocol_price_cancel_keyboard(price_id),
     )

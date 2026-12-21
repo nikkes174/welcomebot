@@ -26,10 +26,21 @@ ACTIVE_PROVIDER_STATUSES = ("pending", "waiting_for_capture")
 IDEMPOTENCY_KEY_TTL = timedelta(hours=23)
 PAYMENT_CHECK_INTERVAL = 15
 RECOVERY_INTERVAL = 30
-DELIVERY_SUCCESS_TEXT = (
-    "Оплата прошла успешно!\n\n"
-    "Спасибо за покупку! Твой протокол уже доступен."
-)
+
+
+def delivery_success_text(protocol_code: str) -> str:
+    if protocol_code == "all":
+        return (
+            "Оплата прошла успешно!\n\n"
+            "К отправке готовы интенсивы "
+            f"{PROTOCOL_NAMES['back']}, {PROTOCOL_NAMES['shoulders']} "
+            f"и {PROTOCOL_NAMES['arms']}."
+        )
+    return (
+        "Оплата прошла успешно!\n\n"
+        f"К отправке готовы материалы интенсива "
+        f"«{PROTOCOL_NAMES[protocol_code]}»."
+    )
 
 
 class PaymentAlreadyPurchased(Exception):
@@ -583,7 +594,9 @@ class PaymentService:
                     await self._send_with_retries(
                         lambda: self._active_bot.send_message(
                             delivery["user_id"],
-                            DELIVERY_SUCCESS_TEXT,
+                            delivery_success_text(
+                                delivery["protocol_code"]
+                            ),
                         )
                     )
                     await payment_storage.mark_delivery_notice_sent(
