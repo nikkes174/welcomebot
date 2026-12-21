@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 import sqlite3
-from typing import Any
+from typing import Any, Optional
 
 from config import PROTOCOL_DB_PATH
 
@@ -104,7 +104,7 @@ async def initialize_protocol_storage() -> None:
     await asyncio.to_thread(_with_connection, lambda connection: None)
 
 
-async def get_protocol(code: str) -> dict[str, Any] | None:
+async def get_protocol(code: str) -> Optional[dict[str, Any]]:
     _validate_code(code)
 
     def operation(connection):
@@ -135,7 +135,7 @@ async def list_protocols() -> list[dict[str, Any]]:
     return await asyncio.to_thread(_with_connection, operation)
 
 
-async def set_protocol_price(code: str, price: int | None) -> None:
+async def set_protocol_price(code: str, price: Optional[int]) -> None:
     _validate_code(code)
     if price is not None and (
         type(price) is not int

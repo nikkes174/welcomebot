@@ -1,3 +1,5 @@
+from typing import Optional
+
 from aiogram.types import InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from service.protocol_storage import list_protocols
@@ -43,7 +45,7 @@ def start_keyboard():
     return kb.as_markup()
 
 
-def format_protocol_price(price: int | None) -> str:
+def format_protocol_price(price: Optional[int]) -> str:
     if price is None:
         return "Цена"
 

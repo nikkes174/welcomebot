@@ -4,6 +4,7 @@ import re
 import time
 from collections import defaultdict
 from contextlib import suppress
+from typing import Optional
 from uuid import uuid4
 
 from aiogram import F, Router, types
@@ -61,13 +62,22 @@ def is_admin_private(event) -> bool:
     )
 
 
-def _admin_price(price: int | None) -> str:
+async def _is_not_service_command(message: types.Message) -> bool:
+    return not bool(
+        message.text and message.text.startswith("/")
+    )
+
+
+def _admin_price(price: Optional[int]) -> str:
     if price is None:
         return "Не установлена"
     return format_protocol_price(price)
 
 
-def _parse_protocol_code(data: str | None, prefix: str) -> str | None:
+def _parse_protocol_code(
+    data: Optional[str],
+    prefix: str,
+) -> Optional[str]:
     if not data or not data.startswith(prefix):
         return None
     code = data[len(prefix):]
@@ -75,9 +85,9 @@ def _parse_protocol_code(data: str | None, prefix: str) -> str | None:
 
 
 def _parse_upload_callback(
-    data: str | None,
+    data: Optional[str],
     action: str,
-) -> tuple[str, str] | None:
+) -> Optional[tuple[str, str]]:
     if not data:
         return None
     parts = data.split(":")
@@ -113,7 +123,14 @@ async def _show_protocol_menu(message: types.Message):
     for code in PROTOCOL_CODES:
         protocol = by_code[code]
         count = bundle_count if code == "all" else len(protocol["materials"])
-        status = "заполнен" if count else "не заполнен"
+        if code == "all":
+            is_ready = all(
+                bool(by_code[item]["materials"])
+                for item in INDIVIDUAL_PROTOCOL_CODES
+            )
+        else:
+            is_ready = bool(protocol["materials"])
+        status = "заполнен" if is_ready else "не заполнен"
         lines.extend(
             (
                 protocol["name"],
@@ -162,7 +179,7 @@ async def _matches_upload_session(
     state: FSMContext,
     data: dict,
     action: str,
-) -> tuple[str, str] | None:
+) -> Optional[tuple[str, str]]:
     parsed = _parse_upload_callback(callback.data, action)
     if parsed is None:
         await callback.answer("Некорректная кнопка.", show_alert=True)
@@ -200,6 +217,43 @@ async def status(message: types.Message):
         )
     else:
         await message.answer("❌ Файл не загружен")
+
+
+@router.message(Command("cancel"))
+async def cancel_admin_operation(
+    message: types.Message,
+    state: FSMContext,
+):
+    if not is_admin_private(message):
+        return
+
+    async with upload_locks[message.from_user.id]:
+        current_state = await state.get_state()
+        data = await state.get_data()
+        active_states = {
+            AdminProtocolState.waiting_for_materials.state,
+            AdminProtocolState.waiting_for_price.state,
+            AdminUploadState.waiting_for_file.state,
+        }
+        if current_state not in active_states:
+            await message.answer("Сейчас нет активной операции.")
+            return
+        await state.clear()
+
+    await message.answer(
+        "Операция отменена. Сохранённые данные не изменены."
+    )
+    code = data.get("protocol_code")
+    if (
+        current_state in {
+            AdminProtocolState.waiting_for_materials.state,
+            AdminProtocolState.waiting_for_price.state,
+        }
+        and code in PROTOCOL_CODES
+    ):
+        await _show_protocol(message, code)
+    elif current_state == AdminUploadState.waiting_for_file.state:
+        await _show_guide_menu(message)
 
 
 @router.callback_query(F.data == "admin_back")
@@ -283,13 +337,19 @@ async def start_protocol_upload(
     )
 
 
-@router.message(AdminProtocolState.waiting_for_materials)
+@router.message(
+    AdminProtocolState.waiting_for_materials,
+    _is_not_service_command,
+)
 async def upload_protocol_material(
     message: types.Message,
     state: FSMContext,
 ):
     if not is_admin_private(message):
         await state.clear()
+        return
+
+    if not await _is_not_service_command(message):
         return
 
     material = extract_material(message)
@@ -590,6 +650,7 @@ async def save_protocol_price(
         f"✅ Цена протокола «{PROTOCOL_NAMES[code]}» обновлена: "
         f"{format_protocol_price(price)}"
     )
+    await _show_protocol(message, code)
 
 
 @router.callback_query(F.data.startswith("admin_protocol_cancel_price:"))

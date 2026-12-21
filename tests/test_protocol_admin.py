@@ -121,6 +121,39 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         non_admin_message.answer.assert_not_awaited()
         self.assertIsNone(non_admin_state.current_state)
 
+    async def test_bundle_is_ready_only_when_all_three_protocols_have_materials(
+        self,
+    ):
+        await replace_protocol_materials(
+            "back",
+            [{"type": "text", "text": "back", "entities": []}],
+        )
+        partial_menu = fake_message()
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.admin_panel(partial_menu, MemoryState())
+        self.assertRegex(
+            partial_menu.answer.await_args.args[0],
+            r"Купить все\nЦена: Не установлена\nМатериалов: 1\n"
+            r"Статус: не заполнен",
+        )
+
+        await replace_protocol_materials(
+            "shoulders",
+            [{"type": "text", "text": "shoulders", "entities": []}],
+        )
+        await replace_protocol_materials(
+            "arms",
+            [{"type": "text", "text": "arms", "entities": []}],
+        )
+        complete_menu = fake_message()
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.admin_panel(complete_menu, MemoryState())
+        self.assertRegex(
+            complete_menu.answer.await_args.args[0],
+            r"Купить все\nЦена: Не установлена\nМатериалов: 3\n"
+            r"Статус: заполнен",
+        )
+
     async def test_prices_persist_validate_and_bundle_price_is_independent(self):
         await set_protocol_price("back", 1590)
         await set_protocol_price("shoulders", 2290)
@@ -257,6 +290,12 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await get_protocol("all"))["price_rub"], 3490)
         self.assertIsNone(state.current_state)
         self.assertIn("3 490 ₽", message.answer.await_args.args[0])
+        self.assertEqual(message.answer.await_count, 2)
+        self.assertIn(
+            "Протокол: Купить все",
+            message.answer.await_args_list[1].args[0],
+        )
+        self.assertIn("Цена: 3 490 ₽", message.answer.await_args_list[1].args[0])
 
     async def test_upload_replaces_atomically_and_bundle_uses_three_protocols(self):
         back = [{"type": "text", "text": "old back", "entities": []}]
@@ -380,6 +419,82 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 state,
             )
         self.assertEqual(await get_protocol_materials("back"), old_materials)
+
+    async def test_service_commands_are_not_stored_as_protocol_materials(self):
+        state = MemoryState(
+            AdminProtocolState.waiting_for_materials.state,
+            {
+                "protocol_code": "back",
+                "upload_id": "upload-cancel",
+                "materials": [],
+                "media_group_last_seen": {},
+            },
+        )
+        message = fake_message(text="/cancel")
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            self.assertFalse(
+                await admin_handlers._is_not_service_command(message)
+            )
+            await admin_handlers.upload_protocol_material(message, state)
+        self.assertEqual((await state.get_data())["materials"], [])
+        self.assertEqual(await get_protocol_materials("back"), [])
+
+    async def test_cancel_command_clears_each_active_state_without_saving(self):
+        old_materials = [
+            {"type": "text", "text": "already saved", "entities": []}
+        ]
+        await replace_protocol_materials("back", old_materials)
+        await set_protocol_price("back", 1590)
+        active_states = (
+            (
+                AdminProtocolState.waiting_for_materials.state,
+                {
+                    "protocol_code": "back",
+                    "upload_id": "draft",
+                    "materials": [
+                        {
+                            "type": "text",
+                            "text": "draft only",
+                            "_source_message_id": 2,
+                        }
+                    ],
+                },
+            ),
+            (
+                AdminProtocolState.waiting_for_price.state,
+                {"protocol_code": "back", "price_id": "price-draft"},
+            ),
+            (admin_handlers.AdminUploadState.waiting_for_file.state, {}),
+        )
+
+        for current_state, state_data in active_states:
+            state = MemoryState(current_state, state_data)
+            message = fake_message(text="/cancel")
+            with (
+                patch.object(admin_handlers, "ADMINS", [1001]),
+                patch.object(
+                    admin_handlers,
+                    "load_file",
+                    return_value={
+                        "file_id": "existing-guide",
+                        "file_type": "document",
+                    },
+                ),
+            ):
+                await admin_handlers.cancel_admin_operation(message, state)
+            self.assertIsNone(state.current_state)
+            self.assertIn(
+                "Сохранённые данные не изменены",
+                message.answer.await_args_list[0].args[0],
+            )
+            self.assertEqual(
+                await get_protocol_materials("back"),
+                old_materials,
+            )
+            self.assertEqual(
+                (await get_protocol("back"))["price_rub"],
+                1590,
+            )
 
     async def test_preview_sends_saved_materials_to_admin_only(self):
         await replace_protocol_materials(

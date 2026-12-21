@@ -1,3 +1,5 @@
+from typing import Optional
+
 from aiogram import Bot
 from aiogram.types import Message, MessageEntity
 
@@ -27,7 +29,7 @@ def deserialize_entities(entities):
     ]
 
 
-def extract_material(message: Message) -> dict | None:
+def extract_material(message: Message) -> Optional[dict]:
     if message.text:
         return {
             "type": "text",
