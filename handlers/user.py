@@ -1,5 +1,9 @@
 from html import escape
-from keyboards import start_keyboard, only_subscribed_keyboard
+from keyboards import (
+    start_keyboard,
+    only_subscribed_keyboard,
+    protocols_keyboard,
+)
 from service.subscription import is_subscribed
 from aiogram import Router, F, types
 from service.file_storage import load_file
@@ -39,6 +43,23 @@ async def start(message: types.Message):
 
 @router.callback_query(F.data == "buy_protocol")
 async def buy_protocol(callback: types.CallbackQuery):
+    await callback.answer()
+
+    await callback.message.answer(
+        "Выбери для себя интересующий протокол",
+        reply_markup=protocols_keyboard()
+    )
+
+
+@router.callback_query(
+    F.data.in_({
+        "protocol_back",
+        "protocol_shoulders",
+        "protocol_arms",
+        "protocol_all",
+    })
+)
+async def select_protocol(callback: types.CallbackQuery):
     await callback.answer()
 
 

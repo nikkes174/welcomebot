@@ -1,5 +1,6 @@
 from aiogram.types import InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from config import PROTOCOL_PRICES
 
 
 def start_keyboard():
@@ -35,6 +36,50 @@ def start_keyboard():
             text="Связаться лично",
             url="https://t.me/pavlovfits",
             icon_custom_emoji_id="5244940072473599757"
+        )
+    )
+
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def format_protocol_price(protocol_key: str) -> str:
+    price = PROTOCOL_PRICES.get(protocol_key)
+
+    if price is None:
+        return "Цена"
+
+    return f"{price:,}".replace(",", " ") + " ₽"
+
+
+def protocols_keyboard():
+    kb = InlineKeyboardBuilder()
+
+    kb.add(
+        InlineKeyboardButton(
+            text=f"Спина | {format_protocol_price('back')}",
+            callback_data="protocol_back"
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
+            text=f"Плечи | {format_protocol_price('shoulders')}",
+            callback_data="protocol_shoulders"
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
+            text=f"Руки | {format_protocol_price('arms')}",
+            callback_data="protocol_arms"
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
+            text=f"Купить все | {format_protocol_price('all')}",
+            callback_data="protocol_all"
         )
     )
 

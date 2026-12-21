@@ -18,3 +18,10 @@ CHANNEL_LINK = "https://t.me/+EWQG05ykyCpjM2Iy"
 GROUP_LINK = "https://t.me/test_fit_chat"
 
 CHECK_GROUP = "@test_fit_chat"
+
+PROTOCOL_PRICES = {
+    "back": None,
+    "shoulders": None,
+    "arms": None,
+    "all": None,
+}
