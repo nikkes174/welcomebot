@@ -136,6 +136,14 @@ async def initialize_payment_storage() -> None:
 
             CREATE INDEX IF NOT EXISTS ix_material_deliveries_pending
             ON material_deliveries(status, next_attempt_at);
+
+            CREATE TABLE IF NOT EXISTS group_invite_links (
+                chat_id INTEGER PRIMARY KEY,
+                protocol_code TEXT NOT NULL
+                    CHECK (protocol_code IN ('back', 'shoulders', 'arms')),
+                invite_link TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
 
@@ -744,3 +752,43 @@ async def get_pending_deliveries() -> list[dict]:
         return [_delivery_from_row(row) for row in rows]
 
     return await asyncio.to_thread(_with_connection, operation)
+
+
+async def get_group_invite_link(chat_id: int) -> Optional[str]:
+    def operation(connection):
+        row = connection.execute(
+            """
+            SELECT invite_link FROM group_invite_links
+            WHERE chat_id = ?
+            """,
+            (chat_id,),
+        ).fetchone()
+        return row["invite_link"] if row else None
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def save_group_invite_link(
+    chat_id: int,
+    protocol_code: str,
+    invite_link: str,
+) -> None:
+    if protocol_code not in INDIVIDUAL_PROTOCOL_CODES:
+        raise ValueError("Unknown group protocol")
+
+    def operation(connection):
+        connection.execute(
+            """
+            INSERT INTO group_invite_links (
+                chat_id, protocol_code, invite_link, updated_at
+            )
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                protocol_code = excluded.protocol_code,
+                invite_link = excluded.invite_link,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (chat_id, protocol_code, invite_link),
+        )
+
+    await asyncio.to_thread(_with_connection, operation)

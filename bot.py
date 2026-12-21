@@ -12,7 +12,9 @@ from handlers.admin import (
     router as admin_router,
 )
 from handlers.join_request import router as join_router
+from handlers.group_access import router as group_access_router
 from service.file_storage import migrate_legacy_storage
+from service.group_access import check_group_permissions
 from service.protocol_storage import initialize_protocol_storage
 from service.payment import payment_service
 
@@ -55,15 +57,22 @@ async def main():
     dp.include_router(user_router)
     dp.include_router(admin_router)
     dp.include_router(join_router)
+    dp.include_router(group_access_router)
     me = await bot.get_me()
     logging.info(f"🤖 Бот запущен: @{me.username} ({me.id})")
 
     # 🔥 ВОТ ЗДЕСЬ
     await on_startup(bot, ADMINS)
+    await check_group_permissions(bot, me.id)
     await payment_service.start(bot)
 
     try:
-        await dp.start_polling(bot)
+        allowed_updates = set(dp.resolve_used_update_types())
+        allowed_updates.add("chat_join_request")
+        await dp.start_polling(
+            bot,
+            allowed_updates=sorted(allowed_updates),
+        )
     finally:
         await payment_service.stop()
         await cancel_admin_background_tasks()

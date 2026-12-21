@@ -1,4 +1,7 @@
+import logging
 import os
+from typing import Optional
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -31,3 +34,29 @@ CHANNEL_LINK = "https://t.me/+EWQG05ykyCpjM2Iy"
 GROUP_LINK = "https://t.me/test_fit_chat"
 
 CHECK_GROUP = "@test_fit_chat"
+
+
+def _optional_group_id(variable_name: str) -> Optional[int]:
+    value = os.getenv(variable_name, "").strip()
+    if not value:
+        return None
+    try:
+        chat_id = int(value)
+    except ValueError:
+        logging.warning(
+            "%s is not a valid Telegram chat ID; this group integration is disabled.",
+            variable_name,
+        )
+        return None
+    if chat_id >= 0:
+        logging.warning(
+            "%s must be a negative Telegram group ID; this group integration is disabled.",
+            variable_name,
+        )
+        return None
+    return chat_id
+
+
+GROUP_BACK_ID = _optional_group_id("GROUP_BACK_ID")
+GROUP_SHOULDERS_ID = _optional_group_id("GROUP_SHOULDERS_ID")
+GROUP_ARMS_ID = _optional_group_id("GROUP_ARMS_ID")

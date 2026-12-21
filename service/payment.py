@@ -12,6 +12,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 
 from service import payment_storage
+from service.group_access import send_group_access_message
 from service.protocol_materials import send_material
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
@@ -608,6 +609,17 @@ class PaymentService:
                     delivery["next_item"] = index + 1
 
                 await payment_storage.complete_delivery(delivery_id)
+                try:
+                    await send_group_access_message(
+                        self._active_bot,
+                        delivery["user_id"],
+                    )
+                except Exception:
+                    logging.exception(
+                        "Could not send optional group access links for "
+                        "delivery %s",
+                        delivery_id,
+                    )
             except Exception as error:
                 retry_after = getattr(error, "retry_after", None)
                 delay = (

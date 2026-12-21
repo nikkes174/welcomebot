@@ -9,6 +9,9 @@ services:
       YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:-}
       YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:-}
       YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
+      GROUP_BACK_ID: ${GROUP_BACK_ID:-}
+      GROUP_SHOULDERS_ID: ${GROUP_SHOULDERS_ID:-}
+      GROUP_ARMS_ID: ${GROUP_ARMS_ID:-}
     volumes:
       - welcomebot_data:/app/data
 

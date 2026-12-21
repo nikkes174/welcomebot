@@ -1,11 +1,11 @@
-from aiogram import Router, types
+from aiogram import F, Router, types
 from config import CHANNEL_ID
 from service.access import allow_user
 
 router = Router()
 
 
-@router.chat_join_request()
+@router.chat_join_request(F.chat.id == CHANNEL_ID)
 async def on_join_request(event: types.ChatJoinRequest):
     print("JOIN REQUEST:", event.from_user.id, "CHAT:", event.chat.id)
 

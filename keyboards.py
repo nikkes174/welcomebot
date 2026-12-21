@@ -19,6 +19,13 @@ def start_keyboard():
 
     kb.add(
         InlineKeyboardButton(
+            text="Мои группы",
+            callback_data="my_groups",
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
             text="Подписаться на канал",
             callback_data="check_sub",
             icon_custom_emoji_id="5242461751789757679"
@@ -140,6 +147,19 @@ def payment_confirmation_keyboard(confirmation_url: str):
             callback_data="protocol_menu",
         )
     )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def group_invite_keyboard(groups: list[dict]):
+    kb = InlineKeyboardBuilder()
+    for group in groups:
+        kb.add(
+            InlineKeyboardButton(
+                text=f"Вступить в группу — {group['name']}",
+                url=group["invite_link"],
+            )
+        )
     kb.adjust(1)
     return kb.as_markup()
 
