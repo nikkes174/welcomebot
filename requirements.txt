@@ -1,2 +1,2 @@
-aiogram
+aiogram>=3.25.0,<4.0
 python-dotenv
