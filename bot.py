@@ -7,8 +7,13 @@ from aiogram.types import BotCommandScopeDefault, MenuButtonCommands, BotCommand
 
 from config import BOT_TOKEN, ADMINS, CHANNEL_ID
 from handlers.user import router as user_router
-from handlers.admin import router as admin_router
+from handlers.admin import (
+    cancel_admin_background_tasks,
+    router as admin_router,
+)
 from handlers.join_request import router as join_router
+from service.file_storage import migrate_legacy_storage
+from service.protocol_storage import initialize_protocol_storage
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,6 +45,9 @@ async def on_startup(bot: Bot, admin_ids: list[int]):
 
 
 async def main():
+    await asyncio.to_thread(migrate_legacy_storage)
+    await initialize_protocol_storage()
+
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
 
@@ -52,7 +60,11 @@ async def main():
     # 🔥 ВОТ ЗДЕСЬ
     await on_startup(bot, ADMINS)
 
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await cancel_admin_background_tasks()
+        await bot.session.close()
 
 
 if __name__ == "__main__":

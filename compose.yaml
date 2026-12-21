@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in the environment or .env}
+      ADMIN: ${ADMIN:-}
+      DATA_DIR: /app/data
+    volumes:
+      - welcomebot_data:/app/data
+
+volumes:
+  welcomebot_data:
+    name: welcomebot-data

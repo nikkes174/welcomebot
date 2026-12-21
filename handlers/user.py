@@ -47,7 +47,7 @@ async def buy_protocol(callback: types.CallbackQuery):
 
     await callback.message.answer(
         "Выбери для себя интересующий протокол",
-        reply_markup=protocols_keyboard()
+        reply_markup=await protocols_keyboard()
     )
 
 

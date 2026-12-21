@@ -1,0 +1,570 @@
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from aiogram.types import MessageEntity
+
+import handlers.admin as admin_handlers
+import handlers.user as user_handlers
+import service.file_storage as file_storage
+from handlers.user import buy_protocol, select_protocol
+from keyboards import protocols_keyboard
+from service.protocol_materials import extract_material
+from service.protocol_storage import (
+    get_bundle_materials,
+    get_protocol,
+    get_protocol_materials,
+    initialize_protocol_storage,
+    replace_protocol_materials,
+    set_protocol_price,
+)
+from service.states import AdminProtocolState
+
+
+class MemoryState:
+    def __init__(self, current_state=None, data=None):
+        self.current_state = current_state
+        self.data = data or {}
+
+    async def get_state(self):
+        return self.current_state
+
+    async def set_state(self, state):
+        self.current_state = state.state
+
+    async def update_data(self, **kwargs):
+        self.data.update(kwargs)
+        return self.data
+
+    async def get_data(self):
+        return dict(self.data)
+
+    async def clear(self):
+        self.current_state = None
+        self.data = {}
+
+
+def fake_message(user_id=1001, text=None, message_id=1, **kwargs):
+    return SimpleNamespace(
+        from_user=SimpleNamespace(id=user_id),
+        chat=SimpleNamespace(type="private"),
+        text=text,
+        message_id=message_id,
+        entities=kwargs.pop("entities", []),
+        media_group_id=kwargs.pop("media_group_id", None),
+        answer=AsyncMock(),
+        edit_reply_markup=AsyncMock(),
+        **kwargs,
+    )
+
+
+def fake_callback(data, user_id=1001, message=None, bot=None):
+    return SimpleNamespace(
+        data=data,
+        from_user=SimpleNamespace(id=user_id),
+        message=message or fake_message(user_id),
+        bot=bot,
+        answer=AsyncMock(),
+    )
+
+
+class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.temp_dir.name, "protocols.sqlite3")
+        self.env_patch = patch.dict(
+            os.environ,
+            {"PROTOCOL_DB_PATH": self.db_path},
+        )
+        self.env_patch.start()
+        await initialize_protocol_storage()
+
+    async def asyncTearDown(self):
+        await admin_handlers.cancel_admin_background_tasks()
+        self.env_patch.stop()
+        self.temp_dir.cleanup()
+
+    async def test_admin_menu_and_non_admin_rejection(self):
+        admin_message = fake_message()
+        state = MemoryState()
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.admin_panel(admin_message, state)
+        admin_message.answer.assert_awaited_once()
+        text = admin_message.answer.await_args.args[0]
+        self.assertIn("⚙️ Управление протоколами", text)
+        self.assertIn("Материалов: 0", text)
+        self.assertEqual(
+            [
+                button.callback_data
+                for row in admin_message.answer.await_args.kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ],
+            [
+                "admin_protocol:back",
+                "admin_protocol:shoulders",
+                "admin_protocol:arms",
+                "admin_protocol:all",
+                "admin_guide",
+            ],
+        )
+
+        non_admin_message = fake_message(user_id=2002)
+        non_admin_state = MemoryState()
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.admin_panel(non_admin_message, non_admin_state)
+        non_admin_message.answer.assert_not_awaited()
+        self.assertIsNone(non_admin_state.current_state)
+
+    async def test_prices_persist_validate_and_bundle_price_is_independent(self):
+        await set_protocol_price("back", 1590)
+        await set_protocol_price("shoulders", 2290)
+        await set_protocol_price("arms", 990)
+        await set_protocol_price("all", 3490)
+        self.assertEqual((await get_protocol("all"))["price_rub"], 3490)
+
+        await initialize_protocol_storage()
+        self.assertEqual((await get_protocol("back"))["price_rub"], 1590)
+        self.assertEqual((await get_protocol("all"))["price_rub"], 3490)
+
+        for invalid_price in (0, -1, 1.5, "1590", True):
+            with self.subTest(invalid_price=invalid_price):
+                with self.assertRaises(ValueError):
+                    await set_protocol_price("back", invalid_price)
+        self.assertEqual((await get_protocol("back"))["price_rub"], 1590)
+
+    async def test_client_keyboard_uses_fresh_prices(self):
+        unpriced = await protocols_keyboard()
+        self.assertEqual(unpriced.inline_keyboard[0][0].text, "Спина | Цена")
+        await set_protocol_price("back", 1590)
+        await set_protocol_price("shoulders", 1590)
+        await set_protocol_price("arms", 990)
+        await set_protocol_price("all", 3490)
+
+        markup = await protocols_keyboard()
+        buttons = [row[0] for row in markup.inline_keyboard]
+        self.assertEqual(
+            [button.text for button in buttons],
+            [
+                "Спина | 1 590 ₽",
+                "Плечи | 1 590 ₽",
+                "Руки | 990 ₽",
+                "Купить все | 3 490 ₽",
+            ],
+        )
+        self.assertEqual(
+            [button.callback_data for button in buttons],
+            [
+                "protocol_back",
+                "protocol_shoulders",
+                "protocol_arms",
+                "protocol_all",
+            ],
+        )
+
+        message = fake_message()
+        callback = fake_callback("buy_protocol", message=message)
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await buy_protocol(callback)
+        callback.answer.assert_awaited_once_with()
+        message.answer.assert_awaited_once()
+        self.assertIn(
+            "Спина | 1 590 ₽",
+            [
+                button.text
+                for row in message.answer.await_args.kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ],
+        )
+        await set_protocol_price("back", 1990)
+        refreshed = await protocols_keyboard()
+        self.assertEqual(
+            refreshed.inline_keyboard[0][0].text,
+            "Спина | 1 990 ₽",
+        )
+
+    async def test_invalid_price_does_not_replace_existing_value(self):
+        await set_protocol_price("back", 1590)
+        state = MemoryState(
+            AdminProtocolState.waiting_for_price.state,
+            {"protocol_code": "back"},
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            for invalid_text in ("0", "-1", "1.5", "words"):
+                message = fake_message(text=invalid_text)
+                await admin_handlers.save_protocol_price(message, state)
+                message.answer.assert_awaited_once()
+        self.assertEqual((await get_protocol("back"))["price_rub"], 1590)
+        self.assertEqual(
+            state.current_state,
+            AdminProtocolState.waiting_for_price.state,
+        )
+
+    async def test_price_cancel_preserves_previous_price(self):
+        await set_protocol_price("back", 1590)
+        state = MemoryState(
+            AdminProtocolState.waiting_for_price.state,
+            {"protocol_code": "back", "price_id": "price-session"},
+        )
+        callback = fake_callback(
+            "admin_protocol_cancel_price:price-session"
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.cancel_protocol_price(callback, state)
+        callback.answer.assert_awaited_once()
+        self.assertIsNone(state.current_state)
+        self.assertEqual((await get_protocol("back"))["price_rub"], 1590)
+
+    async def test_admin_callbacks_reject_non_admin_and_group_chat(self):
+        state = MemoryState()
+        non_admin_callback = fake_callback(
+            "admin_protocol_price:back",
+            user_id=2002,
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.start_protocol_price(
+                non_admin_callback,
+                state,
+            )
+        non_admin_callback.answer.assert_awaited_once()
+        self.assertIsNone(state.current_state)
+
+        group_callback = fake_callback(
+            "admin_protocol_price:back",
+            user_id=1001,
+        )
+        group_callback.message.chat.type = "group"
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.start_protocol_price(group_callback, state)
+        group_callback.answer.assert_awaited_once()
+        self.assertIsNone(state.current_state)
+
+    async def test_price_handler_persists_valid_price(self):
+        state = MemoryState(
+            AdminProtocolState.waiting_for_price.state,
+            {"protocol_code": "all", "price_id": "price-session"},
+        )
+        message = fake_message(text="3490")
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.save_protocol_price(message, state)
+        self.assertEqual((await get_protocol("all"))["price_rub"], 3490)
+        self.assertIsNone(state.current_state)
+        self.assertIn("3 490 ₽", message.answer.await_args.args[0])
+
+    async def test_upload_replaces_atomically_and_bundle_uses_three_protocols(self):
+        back = [{"type": "text", "text": "old back", "entities": []}]
+        await replace_protocol_materials("back", back)
+        await replace_protocol_materials(
+            "shoulders",
+            [{"type": "text", "text": "old back", "entities": []}],
+        )
+        await replace_protocol_materials(
+            "arms",
+            [{"type": "text", "text": "arms", "entities": []}],
+        )
+
+        with self.assertRaises(ValueError):
+            await replace_protocol_materials("back", [])
+        self.assertEqual(await get_protocol_materials("back"), back)
+        self.assertEqual(
+            [item["text"] for item in await get_bundle_materials()],
+            ["old back", "arms"],
+        )
+        with self.assertRaises(ValueError):
+            await replace_protocol_materials("all", back)
+
+        replacement = [{"type": "text", "text": "new back", "entities": []}]
+        await replace_protocol_materials("back", replacement)
+        self.assertEqual(await get_protocol_materials("back"), replacement)
+        self.assertEqual(
+            [item["text"] for item in await get_bundle_materials()],
+            ["new back", "old back", "arms"],
+        )
+
+    async def test_upload_order_album_last_item_and_duplicate_save(self):
+        state = MemoryState(
+            AdminProtocolState.waiting_for_materials.state,
+            {
+                "protocol_code": "back",
+                "upload_id": "upload-1",
+                "materials": [],
+                "media_group_last_seen": {},
+            },
+        )
+        first = fake_message(
+            text="second",
+            message_id=11,
+            media_group_id="album-1",
+        )
+        second = fake_message(
+            text="first",
+            message_id=10,
+            media_group_id="album-1",
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.upload_protocol_material(first, state)
+            save_callback = fake_callback(
+                "admin_protocol_save:back:upload-1"
+            )
+            with (
+                patch.object(admin_handlers, "ALBUM_QUIET_SECONDS", 0.05),
+                patch.object(admin_handlers, "ALBUM_MAX_WAIT_SECONDS", 1),
+            ):
+                await admin_handlers.save_protocol_materials(
+                    save_callback,
+                    state,
+                )
+                duplicate_callback = fake_callback(
+                    "admin_protocol_save:back:upload-1"
+                )
+                await admin_handlers.save_protocol_materials(
+                    duplicate_callback,
+                    state,
+                )
+                await asyncio.sleep(0.1)
+                await admin_handlers.upload_protocol_material(second, state)
+                await asyncio.sleep(0.4)
+
+        duplicate_callback.answer.assert_awaited_once()
+        saved = await get_protocol_materials("back")
+        self.assertEqual([item["text"] for item in saved], ["first", "second"])
+        self.assertTrue(
+            all("_source_message_id" not in item for item in saved)
+        )
+
+    async def test_stale_save_and_cancel_do_not_replace_old_materials(self):
+        old_materials = [
+            {"type": "text", "text": "old", "entities": []}
+        ]
+        await replace_protocol_materials("back", old_materials)
+        state = MemoryState(
+            AdminProtocolState.waiting_for_materials.state,
+            {
+                "protocol_code": "back",
+                "upload_id": "new-upload",
+                "materials": [
+                    {
+                        "type": "text",
+                        "text": "not saved",
+                        "_source_message_id": 10,
+                    }
+                ],
+                "media_group_last_seen": {},
+            },
+        )
+
+        stale_callback = fake_callback(
+            "admin_protocol_save:back:old-upload"
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.save_protocol_materials(
+                stale_callback,
+                state,
+            )
+        stale_callback.answer.assert_awaited_once()
+        self.assertEqual(await get_protocol_materials("back"), old_materials)
+
+        cancel_callback = fake_callback(
+            "admin_protocol_cancel_upload:back:new-upload"
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.cancel_protocol_upload(
+                cancel_callback,
+                state,
+            )
+        self.assertEqual(await get_protocol_materials("back"), old_materials)
+
+    async def test_preview_sends_saved_materials_to_admin_only(self):
+        await replace_protocol_materials(
+            "back",
+            [
+                {"type": "text", "text": "admin preview", "entities": []},
+                {
+                    "type": "document",
+                    "file_id": "admin-file-id",
+                    "caption": "",
+                    "caption_entities": [],
+                },
+            ],
+        )
+        bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            send_document=AsyncMock(),
+        )
+        message = fake_message()
+        callback = fake_callback(
+            "admin_protocol_preview:back",
+            message=message,
+            bot=bot,
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.preview_protocol(callback, MemoryState())
+        bot.send_message.assert_awaited_once_with(
+            chat_id=1001,
+            text="admin preview",
+            entities=[],
+            parse_mode=None,
+        )
+        bot.send_document.assert_awaited_once_with(
+            chat_id=1001,
+            document="admin-file-id",
+            caption=None,
+            caption_entities=[],
+            parse_mode=None,
+        )
+
+    async def test_bundle_preview_sends_three_protocols_in_order_and_continues_on_error(
+        self,
+    ):
+        await replace_protocol_materials(
+            "back",
+            [{"type": "text", "text": "back material", "entities": []}],
+        )
+        await replace_protocol_materials(
+            "shoulders",
+            [
+                {
+                    "type": "document",
+                    "file_id": "unavailable-file",
+                    "caption": "",
+                    "caption_entities": [],
+                }
+            ],
+        )
+        await replace_protocol_materials(
+            "arms",
+            [{"type": "text", "text": "arms material", "entities": []}],
+        )
+        bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            send_document=AsyncMock(side_effect=RuntimeError("unavailable")),
+        )
+        message = fake_message()
+        callback = fake_callback(
+            "admin_protocol_preview:all",
+            message=message,
+            bot=bot,
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.preview_protocol(callback, MemoryState())
+
+        self.assertEqual(
+            [call.kwargs["text"] for call in bot.send_message.await_args_list],
+            ["back material", "arms material"],
+        )
+        bot.send_document.assert_awaited_once()
+        self.assertIn("Не удалось отправить материалов: 1", message.answer.await_args_list[-1].args[0])
+
+    async def test_formatted_text_entities_are_preserved(self):
+        bold = MessageEntity(type="bold", offset=0, length=5)
+        message = fake_message(
+            text="Hello",
+            entities=[bold],
+        )
+        material = extract_material(message)
+        self.assertEqual(material["type"], "text")
+        self.assertEqual(material["text"], "Hello")
+        self.assertEqual(material["entities"][0]["type"], "bold")
+
+    async def test_supported_media_types_are_extracted(self):
+        for media_type in (
+            "document",
+            "video",
+            "photo",
+            "audio",
+            "voice",
+            "animation",
+            "video_note",
+        ):
+            media = SimpleNamespace(file_id=f"{media_type}-id")
+            value = [media] if media_type == "photo" else media
+            message = SimpleNamespace(
+                text=None,
+                caption="caption",
+                caption_entities=[],
+                **{media_type: value},
+            )
+            material = extract_material(message)
+            self.assertEqual(material["type"], media_type)
+            self.assertEqual(material["file_id"], f"{media_type}-id")
+
+    async def test_guide_storage_migrates_without_overwriting_and_remains_usable(
+        self,
+    ):
+        legacy_path = os.path.join(self.temp_dir.name, "legacy.json")
+        persistent_path = os.path.join(self.temp_dir.name, "data", "storage.json")
+        with open(legacy_path, "w", encoding="utf-8") as legacy_file:
+            json.dump({"file_id": "legacy-guide", "file_type": "document"}, legacy_file)
+
+        with (
+            patch.object(file_storage, "LEGACY_STORAGE_FILE", legacy_path),
+            patch.object(file_storage, "STORAGE_FILE", persistent_path),
+        ):
+            os.makedirs(os.path.dirname(persistent_path), exist_ok=True)
+            with open(persistent_path, "w", encoding="utf-8") as mounted_file:
+                json.dump(
+                    {"file_id": "mounted-guide", "file_type": "audio"},
+                    mounted_file,
+                )
+            file_storage.migrate_legacy_storage()
+            self.assertEqual(
+                file_storage.load_file()["file_id"],
+                "mounted-guide",
+            )
+            os.unlink(persistent_path)
+            file_storage.migrate_legacy_storage()
+            self.assertEqual(
+                file_storage.load_file()["file_id"],
+                "legacy-guide",
+            )
+            file_storage.save_file("new-guide", "video")
+            self.assertEqual(
+                file_storage.load_file(),
+                {"file_id": "new-guide", "file_type": "video"},
+            )
+
+    async def test_protocol_callback_does_not_deliver_paid_materials(self):
+        for protocol_code in (
+            "protocol_back",
+            "protocol_shoulders",
+            "protocol_arms",
+            "protocol_all",
+        ):
+            message = fake_message()
+            callback = fake_callback(protocol_code, message=message)
+            await select_protocol(callback)
+            callback.answer.assert_awaited_once_with()
+            message.answer.assert_not_awaited()
+
+    async def test_free_guide_delivery_still_uses_legacy_storage(self):
+        bot = SimpleNamespace(send_document=AsyncMock())
+        callback = fake_callback("get_file", bot=bot)
+        with (
+            patch.object(
+                user_handlers,
+                "is_subscribed",
+                AsyncMock(return_value=True),
+            ),
+            patch.object(
+                user_handlers,
+                "load_file",
+                return_value={
+                    "file_id": "free-guide-id",
+                    "file_type": "document",
+                },
+            ),
+        ):
+            await user_handlers.get_file(callback)
+        bot.send_document.assert_awaited_once_with(1001, "free-guide-id")
+        callback.answer.assert_awaited_once_with("✅")
+
+
+if __name__ == "__main__":
+    unittest.main()

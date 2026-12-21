@@ -1,6 +1,6 @@
 from aiogram.types import InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from config import PROTOCOL_PRICES
+from service.protocol_storage import list_protocols
 
 
 def start_keyboard():
@@ -43,47 +43,170 @@ def start_keyboard():
     return kb.as_markup()
 
 
-def format_protocol_price(protocol_key: str) -> str:
-    price = PROTOCOL_PRICES.get(protocol_key)
-
+def format_protocol_price(price: int | None) -> str:
     if price is None:
         return "Цена"
 
     return f"{price:,}".replace(",", " ") + " ₽"
 
 
-def protocols_keyboard():
+async def protocols_keyboard():
+    protocol_data = await list_protocols()
+    prices = {
+        protocol["code"]: protocol["price_rub"]
+        for protocol in protocol_data
+    }
     kb = InlineKeyboardBuilder()
 
     kb.add(
         InlineKeyboardButton(
-            text=f"Спина | {format_protocol_price('back')}",
+            text=f"Спина | {format_protocol_price(prices.get('back'))}",
             callback_data="protocol_back"
         )
     )
 
     kb.add(
         InlineKeyboardButton(
-            text=f"Плечи | {format_protocol_price('shoulders')}",
+            text=(
+                f"Плечи | "
+                f"{format_protocol_price(prices.get('shoulders'))}"
+            ),
             callback_data="protocol_shoulders"
         )
     )
 
     kb.add(
         InlineKeyboardButton(
-            text=f"Руки | {format_protocol_price('arms')}",
+            text=f"Руки | {format_protocol_price(prices.get('arms'))}",
             callback_data="protocol_arms"
         )
     )
 
     kb.add(
         InlineKeyboardButton(
-            text=f"Купить все | {format_protocol_price('all')}",
+            text=f"Купить все | {format_protocol_price(prices.get('all'))}",
             callback_data="protocol_all"
         )
     )
 
     kb.adjust(1)
+    return kb.as_markup()
+
+
+def admin_keyboard():
+    kb = InlineKeyboardBuilder()
+    for text, callback_data in (
+        ("Спина", "admin_protocol:back"),
+        ("Плечи", "admin_protocol:shoulders"),
+        ("Руки", "admin_protocol:arms"),
+        ("Купить все", "admin_protocol:all"),
+        ("Управление гайдом", "admin_guide"),
+    ):
+        kb.add(
+            InlineKeyboardButton(
+                text=text,
+                callback_data=callback_data,
+            )
+        )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def protocol_admin_keyboard(protocol_code: str):
+    kb = InlineKeyboardBuilder()
+    if protocol_code != "all":
+        kb.add(
+            InlineKeyboardButton(
+                text="📂 Загрузить / заменить материалы",
+                callback_data=f"admin_protocol_upload:{protocol_code}",
+            )
+        )
+    kb.add(
+        InlineKeyboardButton(
+            text="💰 Установить цену",
+            callback_data=f"admin_protocol_price:{protocol_code}",
+        )
+    )
+    preview_text = (
+        "👁 Предпросмотр комплекта"
+        if protocol_code == "all"
+        else "👁 Предпросмотр"
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text=preview_text,
+            callback_data=f"admin_protocol_preview:{protocol_code}",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="◀️ Назад",
+            callback_data="admin_back",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def protocol_upload_keyboard(protocol_code: str, upload_id: str):
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="💾 Сохранить материалы",
+            callback_data=(
+                f"admin_protocol_save:{protocol_code}:{upload_id}"
+            ),
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="❌ Отменить",
+            callback_data=(
+                f"admin_protocol_cancel_upload:{protocol_code}:{upload_id}"
+            ),
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def protocol_price_cancel_keyboard(price_id: str):
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="❌ Отменить",
+            callback_data=f"admin_protocol_cancel_price:{price_id}",
+        )
+    )
+    return kb.as_markup()
+
+
+def guide_admin_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="📤 Загрузить / заменить файл",
+            callback_data="admin_upload",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="◀️ Назад",
+            callback_data="admin_back",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def guide_upload_cancel_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="❌ Отменить",
+            callback_data="admin_upload_cancel",
+        )
+    )
     return kb.as_markup()
 
 
@@ -95,15 +218,4 @@ def only_subscribed_keyboard():
             callback_data="check_sub"
         )
     )
-    return kb.as_markup()
-
-def admin_keyboard():
-    kb = InlineKeyboardBuilder()
-    kb.add(
-        InlineKeyboardButton(
-            text="📤 Загрузить / заменить файл",
-            callback_data="admin_upload"
-        )
-    )
-    kb.adjust(1)
     return kb.as_markup()

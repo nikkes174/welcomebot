@@ -1,0 +1,213 @@
+import asyncio
+import json
+import os
+import sqlite3
+from typing import Any
+
+from config import PROTOCOL_DB_PATH
+
+
+PROTOCOL_NAMES = {
+    "back": "Спина",
+    "shoulders": "Плечи",
+    "arms": "Руки",
+    "all": "Купить все",
+}
+INDIVIDUAL_PROTOCOL_CODES = ("back", "shoulders", "arms")
+PROTOCOL_CODES = (*INDIVIDUAL_PROTOCOL_CODES, "all")
+MAX_SQLITE_INTEGER = 9_223_372_036_854_775_807
+
+
+def _database_path() -> str:
+    return os.path.abspath(
+        os.getenv("PROTOCOL_DB_PATH", PROTOCOL_DB_PATH)
+    )
+
+
+def _with_connection(operation):
+    database_path = _database_path()
+    os.makedirs(os.path.dirname(database_path), exist_ok=True)
+    connection = sqlite3.connect(database_path, timeout=30)
+    connection.row_factory = sqlite3.Row
+
+    try:
+        with connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS protocols (
+                    code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    price_rub INTEGER,
+                    materials_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    CHECK (price_rub IS NULL OR price_rub > 0)
+                )
+                """
+            )
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO protocols (code, name)
+                VALUES (?, ?)
+                """,
+                [(code, PROTOCOL_NAMES[code]) for code in PROTOCOL_CODES],
+            )
+            return operation(connection)
+    finally:
+        connection.close()
+
+
+def _validate_code(code: str) -> None:
+    if code not in PROTOCOL_NAMES:
+        raise ValueError("Unknown protocol")
+
+
+def _row_to_protocol(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "code": row["code"],
+        "name": row["name"],
+        "price_rub": row["price_rub"],
+        "materials": json.loads(row["materials_json"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _bundle_materials(connection: sqlite3.Connection) -> list[dict]:
+    rows = connection.execute(
+        """
+        SELECT code, materials_json
+        FROM protocols
+        WHERE code IN (?, ?, ?)
+        """,
+        INDIVIDUAL_PROTOCOL_CODES,
+    ).fetchall()
+    materials_by_code = {
+        row["code"]: json.loads(row["materials_json"])
+        for row in rows
+    }
+    bundle = []
+    seen = set()
+    for code in INDIVIDUAL_PROTOCOL_CODES:
+        for material in materials_by_code.get(code, []):
+            identity = json.dumps(
+                material,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if identity not in seen:
+                seen.add(identity)
+                bundle.append(material)
+    return bundle
+
+
+async def initialize_protocol_storage() -> None:
+    await asyncio.to_thread(_with_connection, lambda connection: None)
+
+
+async def get_protocol(code: str) -> dict[str, Any] | None:
+    _validate_code(code)
+
+    def operation(connection):
+        row = connection.execute(
+            "SELECT * FROM protocols WHERE code = ?",
+            (code,),
+        ).fetchone()
+        return _row_to_protocol(row) if row else None
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def list_protocols() -> list[dict[str, Any]]:
+    def operation(connection):
+        rows = connection.execute(
+            """
+            SELECT * FROM protocols
+            ORDER BY CASE code
+                WHEN 'back' THEN 1
+                WHEN 'shoulders' THEN 2
+                WHEN 'arms' THEN 3
+                WHEN 'all' THEN 4
+            END
+            """
+        ).fetchall()
+        return [_row_to_protocol(row) for row in rows]
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def set_protocol_price(code: str, price: int | None) -> None:
+    _validate_code(code)
+    if price is not None and (
+        type(price) is not int
+        or price <= 0
+        or price > MAX_SQLITE_INTEGER
+    ):
+        raise ValueError("Price must be a positive integer")
+
+    def operation(connection):
+        cursor = connection.execute(
+            """
+            UPDATE protocols
+            SET price_rub = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE code = ?
+            """,
+            (price, code),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("Unknown protocol")
+
+    await asyncio.to_thread(_with_connection, operation)
+
+
+async def replace_protocol_materials(
+    code: str,
+    materials: list[dict],
+) -> None:
+    _validate_code(code)
+    if code == "all":
+        raise ValueError("Bundle materials are composed from protocols")
+    if not isinstance(materials, list) or not materials:
+        raise ValueError("Materials cannot be empty")
+    if not all(isinstance(material, dict) for material in materials):
+        raise ValueError("Each material must be an object")
+    serialized_materials = json.dumps(
+        materials,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    def operation(connection):
+        cursor = connection.execute(
+            """
+            UPDATE protocols
+            SET materials_json = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE code = ?
+            """,
+            (serialized_materials, code),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("Unknown protocol")
+
+    await asyncio.to_thread(_with_connection, operation)
+
+
+async def get_protocol_materials(code: str) -> list[dict]:
+    _validate_code(code)
+
+    def operation(connection):
+        if code == "all":
+            return _bundle_materials(connection)
+        row = connection.execute(
+            "SELECT materials_json FROM protocols WHERE code = ?",
+            (code,),
+        ).fetchone()
+        return json.loads(row["materials_json"]) if row else []
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def get_bundle_materials() -> list[dict]:
+    return await asyncio.to_thread(
+        _with_connection,
+        _bundle_materials,
+    )
