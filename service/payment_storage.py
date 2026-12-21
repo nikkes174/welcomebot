@@ -17,6 +17,14 @@ ACTIVE_ORDER_STATUSES = (
 )
 
 
+class OverlappingActiveOrder(Exception):
+    """An unpaid bundle or individual order overlaps the requested protocol."""
+
+
+class OrderAlreadyPurchased(Exception):
+    """Access was granted before the new order could be inserted."""
+
+
 def _database_path() -> str:
     return os.path.abspath(os.getenv("PROTOCOL_DB_PATH", PROTOCOL_DB_PATH))
 
@@ -168,6 +176,25 @@ async def create_order(
             if existing is not None:
                 connection.commit()
                 return _order_from_row(existing)
+
+            # BEGIN IMMEDIATE serializes this check and the INSERT even
+            # when requests come from different service instances.
+            conflict = connection.execute(
+                f"""
+                SELECT 1 FROM payment_orders
+                WHERE user_id = ? AND status IN ({placeholders})
+                  AND (protocol_code = 'all' OR ? = 'all')
+                LIMIT 1
+                """,
+                (user_id, *ACTIVE_ORDER_STATUSES, protocol_code),
+            ).fetchone()
+            if conflict is not None:
+                raise OverlappingActiveOrder
+
+            # Access can be granted by the payment monitor after the
+            # service-level check but before this transaction begins.
+            if _has_access(connection, user_id, protocol_code):
+                raise OrderAlreadyPurchased
 
             connection.execute(
                 """
@@ -414,31 +441,31 @@ async def mark_order_paid(order_id: str, payment_id: str) -> Optional[dict]:
     return await asyncio.to_thread(_with_connection, operation)
 
 
+def _has_access(connection, user_id: int, protocol_code: str) -> bool:
+    if protocol_code == "all":
+        rows = connection.execute(
+            "SELECT protocol_code FROM protocol_purchases WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+        owned = {row["protocol_code"] for row in rows}
+        return all(code in owned for code in INDIVIDUAL_PROTOCOL_CODES)
+    row = connection.execute(
+        """
+        SELECT 1 FROM protocol_purchases
+        WHERE user_id = ? AND protocol_code = ?
+        """,
+        (user_id, protocol_code),
+    ).fetchone()
+    return row is not None
+
+
 async def has_protocol_access(user_id: int, protocol_code: str) -> bool:
     if protocol_code not in PROTOCOL_CODES:
         return False
-
-    def operation(connection):
-        if protocol_code == "all":
-            rows = connection.execute(
-                """
-                SELECT protocol_code FROM protocol_purchases
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            ).fetchall()
-            owned = {row["protocol_code"] for row in rows}
-            return all(code in owned for code in INDIVIDUAL_PROTOCOL_CODES)
-        row = connection.execute(
-            """
-            SELECT 1 FROM protocol_purchases
-            WHERE user_id = ? AND protocol_code = ?
-            """,
-            (user_id, protocol_code),
-        ).fetchone()
-        return row is not None
-
-    return await asyncio.to_thread(_with_connection, operation)
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: _has_access(connection, user_id, protocol_code),
+    )
 
 
 async def create_redelivery(
@@ -468,6 +495,22 @@ async def create_redelivery(
             if any(code not in purchases for code in requested_codes):
                 connection.commit()
                 return None
+
+            # Reuse an unfinished delivery (including the original
+            # paid delivery) instead of enqueuing another copy.
+            existing = connection.execute(
+                """
+                SELECT * FROM material_deliveries
+                WHERE user_id = ? AND protocol_code = ?
+                  AND status IN ('pending', 'sending')
+                ORDER BY created_at, rowid
+                LIMIT 1
+                """,
+                (user_id, protocol_code),
+            ).fetchone()
+            if existing is not None:
+                connection.commit()
+                return _delivery_from_row(existing)
 
             order_id = purchases[requested_codes[0]]["order_id"]
             materials = [

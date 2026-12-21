@@ -219,6 +219,7 @@ async def start_protocol_payment(callback: types.CallbackQuery):
         return
 
     await callback.message.answer(
+        f"Стоимость заказа: {format_protocol_price(order['amount_rub'])}\n\n"
         "Для оплаты через СБП нажми кнопку ниже. Материалы будут выданы "
         "после серверного подтверждения платежа.",
         reply_markup=payment_confirmation_keyboard(confirmation_url),

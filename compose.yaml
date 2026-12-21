@@ -8,7 +8,7 @@ services:
       DATA_DIR: /app/data
       YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:-}
       YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:-}
-      YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-https://t.me/}
+      YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
     volumes:
       - welcomebot_data:/app/data
 

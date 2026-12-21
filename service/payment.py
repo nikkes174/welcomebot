@@ -62,6 +62,7 @@ class PaymentService:
         self._order_locks = defaultdict(asyncio.Lock)
         self._delivery_locks = defaultdict(asyncio.Lock)
         self._active_bot = None
+        self._bot_return_url = None
 
     async def has_access(self, user_id: int, protocol_code: str) -> bool:
         return await payment_storage.has_protocol_access(
@@ -111,10 +112,7 @@ class PaymentService:
             "payment_method_data": {"type": "sbp"},
             "confirmation": {
                 "type": "redirect",
-                "return_url": os.getenv(
-                    "YOOKASSA_RETURN_URL",
-                    "https://t.me/",
-                ),
+                "return_url": self._return_url(),
             },
             "capture": True,
             "description": (
@@ -126,6 +124,48 @@ class PaymentService:
                 "protocol_code": protocol_code,
             },
         }
+
+    def _return_url(self) -> str:
+        configured = os.getenv("YOOKASSA_RETURN_URL", "").strip()
+        if configured and configured.rstrip("/") != "https://t.me":
+            return configured
+        if self._bot_return_url:
+            return self._bot_return_url
+        raise PaymentUnavailable("Не настроена ссылка возврата после оплаты.")
+
+    async def _configure_return_url(self, bot: Bot) -> None:
+        configured = os.getenv("YOOKASSA_RETURN_URL", "").strip()
+        if configured and configured.rstrip("/") != "https://t.me":
+            return
+        if self._bot_return_url is None:
+            me = await bot.get_me()
+            if not me.username:
+                raise RuntimeError("Telegram bot has no username")
+            self._bot_return_url = f"https://t.me/{me.username}"
+
+    async def _create_new_order(self, user_id: int, protocol_code: str) -> dict:
+        amount_rub, materials = await self._material_snapshot(protocol_code)
+        order_id = uuid.uuid4().hex
+        try:
+            return await payment_storage.create_order(
+                order_id=order_id,
+                user_id=user_id,
+                protocol_code=protocol_code,
+                amount_rub=amount_rub,
+                materials=materials,
+                idempotency_key=uuid.uuid4().hex,
+                request_payload=self._request_payload(
+                    order_id, user_id, protocol_code, amount_rub,
+                ),
+            )
+        except payment_storage.OverlappingActiveOrder:
+            raise PaymentUnavailable(
+                "У тебя уже есть неоплаченный заказ на комплект или "
+                "отдельный протокол, входящий в него. "
+                "Сначала заверши предыдущую оплату или дождись её отмены."
+            ) from None
+        except payment_storage.OrderAlreadyPurchased:
+            raise PaymentAlreadyPurchased from None
 
     async def create_payment(
         self,
@@ -147,47 +187,15 @@ class PaymentService:
                 protocol_code,
             )
             if order is None:
-                amount_rub, materials = await self._material_snapshot(
-                    protocol_code
-                )
-                order_id = uuid.uuid4().hex
-                idempotency_key = uuid.uuid4().hex
-                request_payload = self._request_payload(
-                    order_id,
-                    user_id,
-                    protocol_code,
-                    amount_rub,
-                )
-                order = await payment_storage.create_order(
-                    order_id=order_id,
-                    user_id=user_id,
-                    protocol_code=protocol_code,
-                    amount_rub=amount_rub,
-                    materials=materials,
-                    idempotency_key=idempotency_key,
-                    request_payload=request_payload,
-                )
+                if bot is not None:
+                    await self._configure_return_url(bot)
+                order = await self._create_new_order(user_id, protocol_code)
 
             order = await self._continue_order(order, bot)
             if order is None:
-                amount_rub, materials = await self._material_snapshot(
-                    protocol_code
-                )
-                order_id = uuid.uuid4().hex
-                order = await payment_storage.create_order(
-                    order_id=order_id,
-                    user_id=user_id,
-                    protocol_code=protocol_code,
-                    amount_rub=amount_rub,
-                    materials=materials,
-                    idempotency_key=uuid.uuid4().hex,
-                    request_payload=self._request_payload(
-                        order_id,
-                        user_id,
-                        protocol_code,
-                        amount_rub,
-                    ),
-                )
+                if bot is not None:
+                    await self._configure_return_url(bot)
+                order = await self._create_new_order(user_id, protocol_code)
                 order = await self._continue_order(order, bot)
             if order is None:
                 raise PaymentNeedsReview(
@@ -654,6 +662,7 @@ class PaymentService:
 
     async def start(self, bot: Bot) -> None:
         self._active_bot = bot
+        await self._configure_return_url(bot)
         await payment_storage.initialize_payment_storage()
         await self.recover_pending_payments(bot)
         self._start_task(

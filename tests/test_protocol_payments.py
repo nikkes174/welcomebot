@@ -80,6 +80,11 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.temp_dir.name, "protocols.sqlite3")
         self.previous_db_path = os.environ.get("PROTOCOL_DB_PATH")
+        self.return_url_env = patch.dict(
+            os.environ, {"YOOKASSA_RETURN_URL": "https://t.me/example_test_bot"}
+        )
+        self.return_url_env.start()
+        self.addCleanup(self.return_url_env.stop)
         os.environ["PROTOCOL_DB_PATH"] = self.db_path
         await initialize_protocol_storage()
         await payment_storage.initialize_payment_storage()
@@ -144,7 +149,7 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(payload["capture"])
             self.assertEqual(
                 payload["confirmation"]["return_url"],
-                "https://t.me/",
+                "https://t.me/example_test_bot",
             )
 
             await self._pay_order(order)
@@ -218,6 +223,87 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             self.provider.create_calls[0][1],
             first["idempotency_key"],
         )
+
+    async def test_bundle_and_individual_active_orders_conflict_both_ways(self):
+        single = await self.service.create_payment(510, "back")
+        with self.assertRaises(PaymentUnavailable):
+            await self.service.create_payment(510, "all")
+        other = await self.service.create_payment(510, "arms")
+        self.assertNotEqual(single["order_id"], other["order_id"])
+
+        bundle = await self.service.create_payment(511, "all")
+        for code in INDIVIDUAL_PROTOCOL_CODES:
+            with self.assertRaises(PaymentUnavailable):
+                await self.service.create_payment(511, code)
+        self.assertEqual(len(self.provider.create_calls), 3)
+
+        self.provider.mark_canceled(bundle["payment_id"])
+        await self.service._check_order_once(bundle)
+        self.assertEqual(
+            (await self.service.create_payment(511, "shoulders"))["protocol_code"],
+            "shoulders",
+        )
+
+    async def test_overlapping_orders_are_atomic_across_service_instances(self):
+        another = PaymentService(self.provider)
+        try:
+            results = await asyncio.gather(
+                self.service.create_payment(512, "back"),
+                another.create_payment(512, "all"),
+                return_exceptions=True,
+            )
+            self.assertEqual(sum(isinstance(x, dict) for x in results), 1)
+            self.assertEqual(
+                sum(isinstance(x, PaymentUnavailable) for x in results), 1
+            )
+            self.assertEqual(len(self.provider.create_calls), 1)
+            self.assertEqual(len(await payment_storage.get_open_orders()), 1)
+        finally:
+            await another.stop()
+
+    async def test_review_order_prevents_overlapping_purchase(self):
+        order = await self.service.create_payment(513, "back")
+        await payment_storage.update_order_status(order["order_id"], "review")
+        with self.assertRaises(PaymentUnavailable):
+            await self.service.create_payment(513, "all")
+        self.assertEqual(len(self.provider.create_calls), 1)
+
+    async def test_return_url_defaults_to_current_bot(self):
+        for index, configured in enumerate(("", "https://t.me/")):
+            service = PaymentService(self.provider)
+            bot = fake_bot()
+            bot.get_me = AsyncMock(
+                return_value=SimpleNamespace(username="actual_protocol_bot")
+            )
+            try:
+                with patch.dict(os.environ, {"YOOKASSA_RETURN_URL": configured}):
+                    await service._configure_return_url(bot)
+                    order = await service.create_payment(520 + index, "back")
+                self.assertEqual(
+                    order["request_payload"]["confirmation"]["return_url"],
+                    "https://t.me/actual_protocol_bot",
+                )
+                bot.get_me.assert_awaited_once()
+            finally:
+                await service.stop()
+
+    async def test_concurrent_redelivery_reuses_unfinished_job(self):
+        order = await self.service.create_payment(530, "arms")
+        await self._pay_order(order)
+        initial = (await payment_storage.get_order(order["order_id"]))[
+            "initial_delivery_id"
+        ]
+        requests = await asyncio.gather(*(
+            payment_storage.create_redelivery(530, "arms") for _ in range(5)
+        ))
+        self.assertEqual({job["delivery_id"] for job in requests}, {initial})
+        await payment_storage.complete_delivery(initial)
+        requests = await asyncio.gather(*(
+            payment_storage.create_redelivery(530, "arms") for _ in range(5)
+        ))
+        self.assertEqual(len({job["delivery_id"] for job in requests}), 1)
+        self.assertNotEqual(requests[0]["delivery_id"], initial)
+        self.assertEqual(len(await payment_storage.get_pending_deliveries()), 1)
 
     async def test_ambiguous_provider_timeout_retries_same_idempotency_key(self):
         self.provider.fail_after_create_once = True

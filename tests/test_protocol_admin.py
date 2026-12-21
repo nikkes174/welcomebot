@@ -694,6 +694,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         )
         order = {
             "confirmation_url": "https://pay.example/order-1",
+            "amount_rub": 1234,
         }
         with patch.object(
             user_handlers.payment_service,
@@ -705,6 +706,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         create_payment.assert_awaited_once_with(1001, "back", callback.bot)
         callback.answer.assert_awaited_once_with()
         message.answer.assert_awaited_once()
+        self.assertIn("Стоимость заказа: 1 234 ₽", message.answer.await_args.args[0])
         buttons = [
             button
             for row in message.answer.await_args.kwargs[
