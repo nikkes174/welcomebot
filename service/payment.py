@@ -1,0 +1,674 @@
+import asyncio
+import inspect
+import logging
+import os
+import uuid
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Optional
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+
+from service import payment_storage
+from service.protocol_materials import send_material
+from service.protocol_storage import (
+    INDIVIDUAL_PROTOCOL_CODES,
+    PROTOCOL_NAMES,
+    get_protocol,
+    get_protocol_materials,
+)
+
+
+ACTIVE_PROVIDER_STATUSES = ("pending", "waiting_for_capture")
+IDEMPOTENCY_KEY_TTL = timedelta(hours=23)
+PAYMENT_CHECK_INTERVAL = 15
+RECOVERY_INTERVAL = 30
+DELIVERY_SUCCESS_TEXT = (
+    "Оплата прошла успешно!\n\n"
+    "Спасибо за покупку! Твой протокол уже доступен."
+)
+
+
+class PaymentAlreadyPurchased(Exception):
+    """The user already owns the requested protocol."""
+
+
+class PaymentUnavailable(Exception):
+    """The price or materials required for the purchase are unavailable."""
+
+
+class PaymentNeedsReview(RuntimeError):
+    """Payment cannot be safely reconciled yet."""
+
+
+class PaymentService:
+    def __init__(
+        self,
+        provider=None,
+        *,
+        payment_check_interval: int = PAYMENT_CHECK_INTERVAL,
+        recovery_interval: int = RECOVERY_INTERVAL,
+        retry_delay: int = 30,
+        sleep=asyncio.sleep,
+    ):
+        self.provider = provider
+        self.payment_check_interval = payment_check_interval
+        self.recovery_interval = recovery_interval
+        self.retry_delay = retry_delay
+        self._sleep = sleep
+        self._tasks = {}
+        self._order_locks = defaultdict(asyncio.Lock)
+        self._delivery_locks = defaultdict(asyncio.Lock)
+        self._active_bot = None
+
+    async def has_access(self, user_id: int, protocol_code: str) -> bool:
+        return await payment_storage.has_protocol_access(
+            user_id,
+            protocol_code,
+        )
+
+    async def _material_snapshot(
+        self,
+        protocol_code: str,
+    ) -> tuple[int, dict[str, list[dict]]]:
+        if protocol_code == "all":
+            protocol = await get_protocol("all")
+            codes = INDIVIDUAL_PROTOCOL_CODES
+        else:
+            protocol = await get_protocol(protocol_code)
+            codes = (protocol_code,)
+
+        if protocol is None or type(protocol["price_rub"]) is not int:
+            raise PaymentUnavailable("Для протокола не установлена цена.")
+        if protocol["price_rub"] <= 0:
+            raise PaymentUnavailable("Для протокола не установлена цена.")
+
+        snapshot = {}
+        for code in codes:
+            materials = await get_protocol_materials(code)
+            if not materials:
+                raise PaymentUnavailable(
+                    f"Материалы протокола «{PROTOCOL_NAMES[code]}» "
+                    "пока недоступны."
+                )
+            snapshot[code] = materials
+        return protocol["price_rub"], snapshot
+
+    def _request_payload(
+        self,
+        order_id: str,
+        user_id: int,
+        protocol_code: str,
+        amount_rub: int,
+    ) -> dict:
+        return {
+            "amount": {
+                "value": f"{Decimal(amount_rub):.2f}",
+                "currency": "RUB",
+            },
+            "payment_method_data": {"type": "sbp"},
+            "confirmation": {
+                "type": "redirect",
+                "return_url": os.getenv(
+                    "YOOKASSA_RETURN_URL",
+                    "https://t.me/",
+                ),
+            },
+            "capture": True,
+            "description": (
+                f"Протокол «{PROTOCOL_NAMES[protocol_code]}»"
+            ),
+            "metadata": {
+                "order_id": order_id,
+                "user_id": str(user_id),
+                "protocol_code": protocol_code,
+            },
+        }
+
+    async def create_payment(
+        self,
+        user_id: int,
+        protocol_code: str,
+        bot: Optional[Bot] = None,
+    ) -> dict:
+        if protocol_code not in PROTOCOL_NAMES:
+            raise ValueError("Unknown protocol")
+        if bot is not None:
+            self._active_bot = bot
+
+        async with self._order_locks[(user_id, protocol_code)]:
+            if await self.has_access(user_id, protocol_code):
+                raise PaymentAlreadyPurchased
+
+            order = await payment_storage.get_active_order(
+                user_id,
+                protocol_code,
+            )
+            if order is None:
+                amount_rub, materials = await self._material_snapshot(
+                    protocol_code
+                )
+                order_id = uuid.uuid4().hex
+                idempotency_key = uuid.uuid4().hex
+                request_payload = self._request_payload(
+                    order_id,
+                    user_id,
+                    protocol_code,
+                    amount_rub,
+                )
+                order = await payment_storage.create_order(
+                    order_id=order_id,
+                    user_id=user_id,
+                    protocol_code=protocol_code,
+                    amount_rub=amount_rub,
+                    materials=materials,
+                    idempotency_key=idempotency_key,
+                    request_payload=request_payload,
+                )
+
+            order = await self._continue_order(order, bot)
+            if order is None:
+                amount_rub, materials = await self._material_snapshot(
+                    protocol_code
+                )
+                order_id = uuid.uuid4().hex
+                order = await payment_storage.create_order(
+                    order_id=order_id,
+                    user_id=user_id,
+                    protocol_code=protocol_code,
+                    amount_rub=amount_rub,
+                    materials=materials,
+                    idempotency_key=uuid.uuid4().hex,
+                    request_payload=self._request_payload(
+                        order_id,
+                        user_id,
+                        protocol_code,
+                        amount_rub,
+                    ),
+                )
+                order = await self._continue_order(order, bot)
+            if order is None:
+                raise PaymentNeedsReview(
+                    "Платёж был отменён платёжной системой. "
+                    "Попробуй оформить его ещё раз."
+                )
+            return order
+
+    async def _continue_order(self, order: dict, bot: Optional[Bot]):
+        if order["status"] == "succeeded":
+            raise PaymentAlreadyPurchased
+        if order["status"] == "canceled":
+            return None
+
+        if not order["payment_id"]:
+            if self._attempt_expired(order):
+                await payment_storage.update_order_status(
+                    order["order_id"],
+                    "review",
+                    "Idempotency window expired before payment result was known",
+                )
+                raise PaymentNeedsReview(
+                    "Платёж требует сверки; новый платёж не создан."
+                )
+            try:
+                order = await self._submit_order(order)
+            except Exception:
+                refreshed = await payment_storage.get_order(order["order_id"])
+                if refreshed and refreshed.get("payment_id"):
+                    self._start_monitor(refreshed, bot)
+                    if refreshed.get("confirmation_url"):
+                        return refreshed
+                elif refreshed and refreshed["status"] == "creating":
+                    self._start_task(
+                        f"create:{order['order_id']}",
+                        self._resume_creation_loop(order["order_id"]),
+                        f"payment-create-recovery-{order['order_id']}",
+                    )
+                raise
+            if order["status"] == "canceled":
+                return None
+            if order["status"] == "review":
+                raise PaymentNeedsReview(
+                    "Не удалось безопасно проверить платёж. "
+                    "Повторное списание не создавалось."
+                )
+            if order["status"] == "succeeded":
+                raise PaymentAlreadyPurchased
+            self._start_monitor(order, bot)
+            return order
+
+        try:
+            await self._check_order_once(order)
+        except Exception:
+            logging.exception(
+                "Could not refresh existing payment order %s",
+                order["order_id"],
+            )
+            refreshed = await payment_storage.get_order(order["order_id"])
+            if refreshed and refreshed.get("confirmation_url"):
+                self._start_monitor(refreshed, bot)
+                return refreshed
+            raise PaymentNeedsReview(
+                "Не удалось обновить статус платежа. "
+                "Повторный платёж не создан."
+            )
+
+        refreshed = await payment_storage.get_order(order["order_id"])
+        if refreshed is None or refreshed["status"] == "canceled":
+            return None
+        if refreshed["status"] == "succeeded":
+            raise PaymentAlreadyPurchased
+        if refreshed["status"] == "review":
+            raise PaymentNeedsReview(
+                "Платёж требует сверки. Повторный платёж не создан."
+            )
+        self._start_monitor(refreshed, bot)
+        return refreshed
+
+    @staticmethod
+    def _attempt_expired(order: dict) -> bool:
+        try:
+            created = datetime.fromisoformat(order["created_at"])
+        except (TypeError, ValueError):
+            return True
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        else:
+            created = created.astimezone(timezone.utc)
+        return datetime.now(timezone.utc) - created >= IDEMPOTENCY_KEY_TTL
+
+    async def _provider_call(self, method_name: str, *args):
+        if self.provider is not None:
+            method = getattr(self.provider, method_name)
+            result = method(*args)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        shop_id = os.getenv("YOOKASSA_SHOP_ID")
+        secret_key = os.getenv("YOOKASSA_SECRET_KEY")
+        if not shop_id or not secret_key:
+            raise RuntimeError(
+                "YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY must be configured"
+            )
+
+        def call_sdk():
+            from yookassa import Configuration, Payment
+
+            Configuration.account_id = shop_id
+            Configuration.secret_key = secret_key
+            sdk_method = {
+                "create_payment": "create",
+                "find_payment": "find_one",
+            }[method_name]
+            return getattr(Payment, sdk_method)(*args)
+
+        return await asyncio.to_thread(call_sdk)
+
+    async def _submit_order(self, order: dict) -> dict:
+        if order["status"] != "creating" or order["payment_id"]:
+            raise PaymentNeedsReview("Order is no longer awaiting creation")
+
+        payment = await self._provider_call(
+            "create_payment",
+            order["request_payload"],
+            order["idempotency_key"],
+        )
+        payment_id = self._field(payment, "id")
+        if not payment_id:
+            raise PaymentNeedsReview(
+                "ЮKassa не вернула ID созданного платежа."
+            )
+        provider_status = self._field(payment, "status", "pending")
+        confirmation = self._field(payment, "confirmation")
+        confirmation_url = self._field(
+            confirmation,
+            "confirmation_url",
+        )
+        if provider_status == "canceled":
+            status = "canceled"
+        elif provider_status in ACTIVE_PROVIDER_STATUSES:
+            status = provider_status
+        elif provider_status == "succeeded":
+            # A create response is never enough to grant access. The order is
+            # checked again through Payment.find_one below.
+            status = "pending"
+        else:
+            status = "review"
+
+        order = await payment_storage.bind_provider_payment(
+            order["order_id"],
+            str(payment_id),
+            confirmation_url,
+            status,
+        )
+        if status == "review":
+            await payment_storage.update_order_status(
+                order["order_id"],
+                "review",
+                f"Unknown provider status: {provider_status!r}",
+            )
+        if provider_status == "succeeded":
+            await self._check_order_once(order)
+            order = await payment_storage.get_order(order["order_id"])
+        return order
+
+    @staticmethod
+    def _field(value, name: str, default=None):
+        if value is None:
+            return default
+        if isinstance(value, dict):
+            return value.get(name, default)
+        return getattr(value, name, default)
+
+    @classmethod
+    def _identity_matches(cls, payment, order: dict) -> bool:
+        metadata = cls._field(payment, "metadata", {}) or {}
+        amount = cls._field(payment, "amount")
+        amount_value = cls._field(amount, "value")
+        currency = cls._field(amount, "currency")
+        try:
+            actual_amount = Decimal(str(amount_value))
+            expected_amount = Decimal(str(order["amount_rub"]))
+            valid_amount = (
+                actual_amount.is_finite()
+                and actual_amount == expected_amount
+            )
+        except (InvalidOperation, ValueError, TypeError):
+            valid_amount = False
+
+        return bool(
+            str(cls._field(payment, "id", "")) == str(order["payment_id"])
+            and str(cls._field(metadata, "order_id", ""))
+            == str(order["order_id"])
+            and str(cls._field(metadata, "user_id", ""))
+            == str(order["user_id"])
+            and str(cls._field(metadata, "protocol_code", ""))
+            == str(order["protocol_code"])
+            and currency == order["currency"]
+            and valid_amount
+        )
+
+    @classmethod
+    def _is_verified_success(cls, payment, order: dict) -> bool:
+        return bool(
+            cls._field(payment, "status") == "succeeded"
+            and cls._field(payment, "paid") is True
+            and cls._identity_matches(payment, order)
+        )
+
+    async def _check_order_once(self, order: dict) -> str:
+        payment_id = order.get("payment_id")
+        if not payment_id:
+            return "creating"
+
+        payment = await self._provider_call("find_payment", payment_id)
+        status = self._field(payment, "status")
+        if not self._identity_matches(payment, order):
+            await payment_storage.update_order_status(
+                order["order_id"],
+                "review",
+                "Payment ID, amount, currency, order or buyer did not match",
+            )
+            return "review"
+
+        if status in ACTIVE_PROVIDER_STATUSES:
+            confirmation = self._field(payment, "confirmation")
+            confirmation_url = self._field(
+                confirmation,
+                "confirmation_url",
+            ) or order.get("confirmation_url")
+            await payment_storage.bind_provider_payment(
+                order["order_id"],
+                payment_id,
+                confirmation_url,
+                status,
+            )
+            return status
+
+        if status == "canceled":
+            await payment_storage.update_order_status(
+                order["order_id"],
+                "canceled",
+            )
+            return "canceled"
+
+        if status == "succeeded":
+            if not self._is_verified_success(payment, order):
+                await payment_storage.update_order_status(
+                    order["order_id"],
+                    "review",
+                    "Succeeded payment was not paid or did not match order",
+                )
+                return "review"
+            delivery = await payment_storage.mark_order_paid(
+                order["order_id"],
+                payment_id,
+            )
+            if delivery is not None:
+                self._start_delivery(delivery)
+            return "succeeded"
+
+        await payment_storage.update_order_status(
+            order["order_id"],
+            "review",
+            f"Unknown provider status: {status!r}",
+        )
+        return "review"
+
+    async def _resume_creation_loop(self, order_id: str) -> None:
+        while True:
+            order = await payment_storage.get_order(order_id)
+            if order is None or order["status"] != "creating":
+                return
+            if self._attempt_expired(order):
+                await payment_storage.update_order_status(
+                    order_id,
+                    "review",
+                    "Idempotency window expired while creation was unresolved",
+                )
+                return
+            try:
+                order = await self._submit_order(order)
+            except Exception:
+                logging.exception(
+                    "Could not recover payment creation for order %s",
+                    order_id,
+                )
+                await self._sleep(self.recovery_interval)
+                continue
+            if order["status"] in ACTIVE_PROVIDER_STATUSES:
+                self._start_monitor(order, self._active_bot)
+            return
+
+    def _start_task(self, key: str, coroutine, name: str) -> None:
+        existing = self._tasks.get(key)
+        if existing is not None and not existing.done():
+            coroutine.close()
+            return
+        task = asyncio.create_task(coroutine, name=name)
+        self._tasks[key] = task
+
+        def remove_finished(finished_task):
+            if self._tasks.get(key) is finished_task:
+                self._tasks.pop(key, None)
+            if finished_task.cancelled():
+                return
+            error = finished_task.exception()
+            if error is not None:
+                logging.error(
+                    "Payment task failed: %s",
+                    key,
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+
+        task.add_done_callback(remove_finished)
+
+    def _start_monitor(self, order: dict, bot: Optional[Bot]) -> None:
+        if bot is not None:
+            self._active_bot = bot
+        if self._active_bot is None or not order.get("payment_id"):
+            return
+        order_id = order["order_id"]
+        self._start_task(
+            f"monitor:{order_id}",
+            self._watch_order(order_id, self._active_bot),
+            f"payment-monitor-{order_id}",
+        )
+
+    async def _watch_order(self, order_id: str, bot: Bot) -> None:
+        while True:
+            order = await payment_storage.get_order(order_id)
+            if order is None or order["status"] in ("succeeded", "canceled"):
+                return
+            try:
+                status = await self._check_order_once(order)
+            except Exception:
+                logging.exception(
+                    "Failed to check YooKassa order %s",
+                    order_id,
+                )
+                status = "retry"
+            if status in ("succeeded", "canceled"):
+                return
+            await self._sleep(self.payment_check_interval)
+
+    async def request_redelivery(
+        self,
+        user_id: int,
+        protocol_code: str,
+        bot: Bot,
+    ) -> Optional[dict]:
+        self._active_bot = bot
+        delivery = await payment_storage.create_redelivery(
+            user_id,
+            protocol_code,
+        )
+        if delivery is not None:
+            self._start_delivery(delivery)
+        return delivery
+
+    def _start_delivery(self, delivery: dict) -> None:
+        if self._active_bot is None:
+            return
+        self._start_task(
+            f"delivery:{delivery['delivery_id']}",
+            self._run_delivery(delivery["delivery_id"]),
+            f"material-delivery-{delivery['delivery_id']}",
+        )
+
+    async def _run_delivery(self, delivery_id: str) -> None:
+        if self._active_bot is None:
+            return
+        async with self._delivery_locks[delivery_id]:
+            delivery = await payment_storage.mark_delivery_started(
+                delivery_id
+            )
+            if delivery is None or delivery["status"] == "completed":
+                return
+
+            try:
+                if not delivery["notice_sent"]:
+                    await self._send_with_retries(
+                        lambda: self._active_bot.send_message(
+                            delivery["user_id"],
+                            DELIVERY_SUCCESS_TEXT,
+                        )
+                    )
+                    await payment_storage.mark_delivery_notice_sent(
+                        delivery_id
+                    )
+                    delivery["notice_sent"] = True
+
+                materials = delivery["materials"]
+                while delivery["next_item"] < len(materials):
+                    index = delivery["next_item"]
+                    item = materials[index]
+                    await self._send_with_retries(
+                        lambda item=item: send_material(
+                            self._active_bot,
+                            delivery["user_id"],
+                            item["material"],
+                        )
+                    )
+                    await payment_storage.advance_delivery(
+                        delivery_id,
+                        index + 1,
+                    )
+                    delivery["next_item"] = index + 1
+
+                await payment_storage.complete_delivery(delivery_id)
+            except Exception as error:
+                retry_after = getattr(error, "retry_after", None)
+                delay = (
+                    max(self.retry_delay, int(float(retry_after)))
+                    if retry_after is not None
+                    else self.retry_delay
+                )
+                logging.exception(
+                    "Could not deliver materials for job %s",
+                    delivery_id,
+                )
+                await payment_storage.fail_delivery(
+                    delivery_id,
+                    str(error),
+                    delay,
+                )
+
+    async def _send_with_retries(self, send):
+        for attempt in range(3):
+            try:
+                return await send()
+            except TelegramRetryAfter as error:
+                if attempt == 2:
+                    raise
+                await self._sleep(max(0, float(error.retry_after)))
+            except TelegramNetworkError:
+                if attempt == 2:
+                    raise
+                await self._sleep(min(2 ** attempt, 8))
+
+    async def recover_pending_payments(self, bot: Bot) -> None:
+        self._active_bot = bot
+        for order in await payment_storage.get_open_orders():
+            if order["status"] == "creating" and not order["payment_id"]:
+                self._start_task(
+                    f"create:{order['order_id']}",
+                    self._resume_creation_loop(order["order_id"]),
+                    f"payment-create-recovery-{order['order_id']}",
+                )
+            else:
+                self._start_monitor(order, bot)
+        for delivery in await payment_storage.get_pending_deliveries():
+            self._start_delivery(delivery)
+
+    async def _recovery_loop(self, bot: Bot) -> None:
+        while True:
+            try:
+                await self.recover_pending_payments(bot)
+            except Exception:
+                logging.exception("Payment recovery cycle failed")
+            await self._sleep(self.recovery_interval)
+
+    async def start(self, bot: Bot) -> None:
+        self._active_bot = bot
+        await payment_storage.initialize_payment_storage()
+        await self.recover_pending_payments(bot)
+        self._start_task(
+            "recovery-loop",
+            self._recovery_loop(bot),
+            "payment-recovery-loop",
+        )
+
+    async def stop(self) -> None:
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
+
+payment_service = PaymentService()

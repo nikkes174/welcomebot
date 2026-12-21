@@ -11,6 +11,7 @@ from aiogram.types import MessageEntity
 import handlers.admin as admin_handlers
 import handlers.user as user_handlers
 import service.file_storage as file_storage
+import service.payment_storage as payment_storage
 from handlers.user import buy_protocol, select_protocol
 from keyboards import protocols_keyboard
 from service.protocol_materials import extract_material
@@ -82,6 +83,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         )
         self.env_patch.start()
         await initialize_protocol_storage()
+        await payment_storage.initialize_payment_storage()
 
     async def asyncTearDown(self):
         await admin_handlers.cancel_admin_background_tasks()
@@ -645,7 +647,17 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 {"file_id": "new-guide", "file_type": "video"},
             )
 
-    async def test_protocol_callback_does_not_deliver_paid_materials(self):
+    async def test_protocol_selection_shows_payment_without_delivering_materials(
+        self,
+    ):
+        for code in ("back", "shoulders", "arms"):
+            await set_protocol_price(code, 1000)
+            await replace_protocol_materials(
+                code,
+                [{"type": "text", "text": code, "entities": []}],
+            )
+        await set_protocol_price("all", 2500)
+
         for protocol_code in (
             "protocol_back",
             "protocol_shoulders",
@@ -656,7 +668,92 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             callback = fake_callback(protocol_code, message=message)
             await select_protocol(callback)
             callback.answer.assert_awaited_once_with()
-            message.answer.assert_not_awaited()
+            message.answer.assert_awaited_once()
+            self.assertIn(
+                "После успешной оплаты материалы будут выданы автоматически.",
+                message.answer.await_args.args[0],
+            )
+            buttons = [
+                button
+                for row in message.answer.await_args.kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ]
+            self.assertIn(
+                f"protocol_pay:{protocol_code.removeprefix('protocol_')}",
+                [button.callback_data for button in buttons],
+            )
+
+    async def test_payment_callback_uses_provider_confirmation_url(self):
+        message = fake_message()
+        callback = fake_callback(
+            "protocol_pay:back",
+            message=message,
+            bot=SimpleNamespace(),
+        )
+        order = {
+            "confirmation_url": "https://pay.example/order-1",
+        }
+        with patch.object(
+            user_handlers.payment_service,
+            "create_payment",
+            AsyncMock(return_value=order),
+        ) as create_payment:
+            await user_handlers.start_protocol_payment(callback)
+
+        create_payment.assert_awaited_once_with(1001, "back", callback.bot)
+        callback.answer.assert_awaited_once_with()
+        message.answer.assert_awaited_once()
+        buttons = [
+            button
+            for row in message.answer.await_args.kwargs[
+                "reply_markup"
+            ].inline_keyboard
+            for button in row
+        ]
+        self.assertEqual(
+            buttons[0].url,
+            "https://pay.example/order-1",
+        )
+
+    async def test_protocol_without_price_or_materials_has_no_pay_button(self):
+        message = fake_message()
+        callback = fake_callback("protocol_back", message=message)
+        await select_protocol(callback)
+        self.assertIn(
+            "Стоимость: не установлена",
+            message.answer.await_args.args[0],
+        )
+        self.assertNotIn(
+            "protocol_pay:back",
+            [
+                button.callback_data
+                for row in message.answer.await_args.kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ],
+        )
+
+        await set_protocol_price("back", 1290)
+        message = fake_message()
+        callback = fake_callback("protocol_back", message=message)
+        await select_protocol(callback)
+        self.assertIn(
+            "необходимые материалы ещё не загружены",
+            message.answer.await_args.args[0],
+        )
+        self.assertNotIn(
+            "protocol_pay:back",
+            [
+                button.callback_data
+                for row in message.answer.await_args.kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ],
+        )
 
     async def test_free_guide_delivery_still_uses_legacy_storage(self):
         bot = SimpleNamespace(send_document=AsyncMock())

@@ -1,2 +1,3 @@
 aiogram>=3.25.0,<4.0
 python-dotenv
+yookassa>=3,<4

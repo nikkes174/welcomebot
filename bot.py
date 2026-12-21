@@ -14,6 +14,7 @@ from handlers.admin import (
 from handlers.join_request import router as join_router
 from service.file_storage import migrate_legacy_storage
 from service.protocol_storage import initialize_protocol_storage
+from service.payment import payment_service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,10 +60,12 @@ async def main():
 
     # 🔥 ВОТ ЗДЕСЬ
     await on_startup(bot, ADMINS)
+    await payment_service.start(bot)
 
     try:
         await dp.start_polling(bot)
     finally:
+        await payment_service.stop()
         await cancel_admin_background_tasks()
         await bot.session.close()
 

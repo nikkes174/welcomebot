@@ -95,6 +95,55 @@ async def protocols_keyboard():
     return kb.as_markup()
 
 
+def protocol_detail_keyboard(
+    protocol_code: str,
+    *,
+    can_pay: bool,
+    already_purchased: bool = False,
+):
+    kb = InlineKeyboardBuilder()
+    if already_purchased:
+        kb.add(
+            InlineKeyboardButton(
+                text="📥 Получить материалы ещё раз",
+                callback_data=f"protocol_redeliver:{protocol_code}",
+            )
+        )
+    elif can_pay:
+        kb.add(
+            InlineKeyboardButton(
+                text="💳 Оплатить",
+                callback_data=f"protocol_pay:{protocol_code}",
+            )
+        )
+    kb.add(
+        InlineKeyboardButton(
+            text="◀️ Назад",
+            callback_data="protocol_menu",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def payment_confirmation_keyboard(confirmation_url: str):
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="Перейти к оплате через СБП",
+            url=confirmation_url,
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="◀️ Назад к протоколам",
+            callback_data="protocol_menu",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
 def admin_keyboard():
     kb = InlineKeyboardBuilder()
     for text, callback_data in (
