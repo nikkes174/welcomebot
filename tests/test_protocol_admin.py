@@ -1,21 +1,35 @@
 import asyncio
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import ANY, AsyncMock, call, patch
 
 from aiogram.types import MessageEntity
 
-from config import OFFER_URL, PERSONAL_DATA_CONSENT_URL, PRIVACY_POLICY_URL
+from config import (
+    CHANNEL_LINK,
+    OFFER_URL,
+    PERSONAL_DATA_CONSENT_URL,
+    PRIVACY_POLICY_URL,
+)
 import service.group_access as group_access
 import handlers.admin as admin_handlers
 import handlers.user as user_handlers
 import service.file_storage as file_storage
 import service.payment_storage as payment_storage
+from service.payment import PaymentService
 from handlers.user import buy_protocol, select_protocol
+from handlers.handlers_texts import (
+    FOOD_EMOJI,
+    LOCK_EMOJI,
+    MONEY_EMOJI,
+    PDF_EMOJI,
+)
 from keyboards import (
+    only_subscribed_keyboard,
     payment_confirmation_keyboard,
     protocol_detail_keyboard,
     protocols_keyboard,
@@ -25,6 +39,7 @@ from service.scheduled_messages_storage import (
     get_marketing_consent_status,
     set_marketing_consent,
 )
+from service.free_guide import GuideDeliveryResult
 from service.protocol_materials import extract_material
 from service.protocol_storage import (
     PROTOCOL_NAMES,
@@ -36,7 +51,7 @@ from service.protocol_storage import (
     replace_protocol_materials,
     set_protocol_price,
 )
-from service.states import AdminProtocolState
+from service.states import AdminProtocolState, AdminUploadState
 
 
 class MemoryState:
@@ -303,6 +318,42 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             message.answer.await_args.kwargs["reply_markup"],
             start_keyboard(),
         )
+
+    async def test_channel_button_opens_channel_and_guide_button_is_separate(self):
+        buttons = [
+            button
+            for row in start_keyboard().inline_keyboard
+            for button in row
+        ]
+        channel_button = next(
+            button for button in buttons
+            if button.text == "Подписаться на канал"
+        )
+        guide_button = next(
+            button for button in buttons
+            if button.text == "Получить гайдик"
+        )
+        self.assertEqual(channel_button.url, CHANNEL_LINK)
+        self.assertIsNone(channel_button.callback_data)
+        self.assertEqual(
+            channel_button.icon_custom_emoji_id,
+            "5242461751789757679",
+        )
+        self.assertEqual(guide_button.callback_data, "get_file")
+        self.assertIsNone(guide_button.url)
+
+        guide_buttons = [
+            button
+            for row in only_subscribed_keyboard().inline_keyboard
+            for button in row
+        ]
+        self.assertEqual(
+            [button.text for button in guide_buttons],
+            ["Подписаться на канал", "Проверить подписку"],
+        )
+        self.assertEqual(guide_buttons[0].url, CHANNEL_LINK)
+        self.assertEqual(guide_buttons[0].icon_custom_emoji_id, "5242461751789757679")
+        self.assertEqual(guide_buttons[1].callback_data, "check_sub")
 
     async def test_invalid_price_does_not_replace_existing_value(self):
         await set_protocol_price("back", 1590)
@@ -691,6 +742,198 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         bot.send_document.assert_awaited_once()
         self.assertIn("Не удалось отправить материалов: 1", message.answer.await_args_list[-1].args[0])
 
+    async def test_bundle_preview_deduplicates_pdf_and_matches_payment_snapshot(
+        self,
+    ):
+        file_contents = {
+            "back-training": b"back-training",
+            "nutrition-back": b"same-nutrition-pdf",
+            "nutrition-delts": b"same-nutrition-pdf",
+            "delts-training": b"delts-training",
+            "nutrition-arms": b"same-nutrition-pdf",
+            "arms-training": b"arms-training",
+        }
+        materials = {
+            "back": ("back-training", "nutrition-back"),
+            "shoulders": ("nutrition-delts", "delts-training"),
+            "arms": ("nutrition-arms", "arms-training"),
+        }
+        for code, file_ids in materials.items():
+            await replace_protocol_materials(
+                code,
+                [
+                    {
+                        "type": "document",
+                        "file_id": file_id,
+                        "file_unique_id": f"upload-{file_id}",
+                        "file_name": (
+                            "NUTRITION.pdf"
+                            if file_id.startswith("nutrition-")
+                            else f"{file_id}.pdf"
+                        ),
+                        "caption": "",
+                        "caption_entities": [],
+                    }
+                    for file_id in file_ids
+                ],
+            )
+        await set_protocol_price("all", 3490)
+
+        async def download_file(file_path, destination=None, **kwargs):
+            destination.write(file_contents[file_path])
+            return destination
+
+        def create_preview_bot():
+            return SimpleNamespace(
+                id=123456,
+                send_message=AsyncMock(),
+                send_document=AsyncMock(),
+                get_file=AsyncMock(
+                    side_effect=lambda file_id: SimpleNamespace(
+                        file_path=file_id,
+                        file_unique_id=f"telegram-{file_id}",
+                    )
+                ),
+                download_file=AsyncMock(side_effect=download_file),
+            )
+
+        bot = create_preview_bot()
+        callback = fake_callback(
+            "admin_protocol_preview:all",
+            message=fake_message(),
+            bot=bot,
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.preview_protocol(callback, MemoryState())
+
+        expected_file_ids = [
+            "back-training",
+            "nutrition-back",
+            "delts-training",
+            "arms-training",
+        ]
+        self.assertEqual(
+            [
+                call.kwargs["document"]
+                for call in bot.send_document.await_args_list
+            ],
+            expected_file_ids,
+        )
+        self.assertEqual(bot.get_file.await_count, 6)
+        self.assertEqual(bot.download_file.await_count, 6)
+        total_stored_materials = 0
+        for code in materials:
+            total_stored_materials += len(await get_protocol_materials(code))
+        self.assertEqual(total_stored_materials, 6)
+
+        await initialize_protocol_storage()
+        restarted_bot = create_preview_bot()
+        restarted_callback = fake_callback(
+            "admin_protocol_preview:all",
+            message=fake_message(),
+            bot=restarted_bot,
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.preview_protocol(
+                restarted_callback,
+                MemoryState(),
+            )
+        self.assertEqual(
+            [
+                call.kwargs["document"]
+                for call in restarted_bot.send_document.await_args_list
+            ],
+            expected_file_ids,
+        )
+        restarted_bot.get_file.assert_not_awaited()
+        restarted_bot.download_file.assert_not_awaited()
+
+        payment_bot = create_preview_bot()
+        _, _, payment_delivery = await PaymentService()._material_snapshot(
+            "all",
+            payment_bot,
+        )
+        self.assertEqual(
+            [
+                item["material"]["file_id"]
+                for item in payment_delivery
+            ],
+            expected_file_ids,
+        )
+        payment_bot.get_file.assert_not_awaited()
+        payment_bot.download_file.assert_not_awaited()
+        connection = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM payment_orders"
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            connection.close()
+
+    async def test_bundle_preview_keeps_same_named_files_with_different_content(
+        self,
+    ):
+        file_contents = {
+            "same-name-back": b"back-content",
+            "same-name-delts": b"delts-content",
+        }
+        await replace_protocol_materials(
+            "back",
+            [
+                {
+                    "type": "document",
+                    "file_id": "same-name-back",
+                    "file_name": "NUTRITION.pdf",
+                }
+            ],
+        )
+        await replace_protocol_materials(
+            "shoulders",
+            [
+                {
+                    "type": "document",
+                    "file_id": "same-name-delts",
+                    "file_name": "NUTRITION.pdf",
+                }
+            ],
+        )
+        await replace_protocol_materials(
+            "arms",
+            [{"type": "text", "text": "arms note", "entities": []}],
+        )
+
+        async def download_file(file_path, destination=None, **kwargs):
+            destination.write(file_contents[file_path])
+            return destination
+
+        bot = SimpleNamespace(
+            id=123456,
+            send_message=AsyncMock(),
+            send_document=AsyncMock(),
+            get_file=AsyncMock(
+                side_effect=lambda file_id: SimpleNamespace(
+                    file_path=file_id,
+                    file_unique_id=f"unique-{file_id}",
+                )
+            ),
+            download_file=AsyncMock(side_effect=download_file),
+        )
+        callback = fake_callback(
+            "admin_protocol_preview:all",
+            message=fake_message(),
+            bot=bot,
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.preview_protocol(callback, MemoryState())
+
+        self.assertEqual(
+            [call.kwargs["document"] for call in bot.send_document.await_args_list],
+            ["same-name-back", "same-name-delts"],
+        )
+
     async def test_formatted_text_entities_are_preserved(self):
         bold = MessageEntity(type="bold", offset=0, length=5)
         message = fake_message(
@@ -766,7 +1009,30 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 {"file_id": "new-guide", "file_type": "video"},
             )
 
-    async def test_protocol_selection_shows_payment_without_delivering_materials(
+    async def test_admin_guide_upload_saves_current_bot_id(self):
+        message = fake_message(
+            bot=SimpleNamespace(id=812345),
+            document=SimpleNamespace(file_id="new-current-bot-guide"),
+        )
+        state = MemoryState(AdminUploadState.waiting_for_file.state)
+        with (
+            patch.object(admin_handlers, "ADMINS", [1001]),
+            patch.object(admin_handlers, "save_file") as save_file,
+        ):
+            await admin_handlers.handle_admin_file(message, state)
+
+        save_file.assert_called_once_with(
+            "new-current-bot-guide",
+            "document",
+            812345,
+        )
+        self.assertIsNone(state.current_state)
+        self.assertIn(
+            "Файл гайда обновлён",
+            message.answer.await_args_list[0].args[0],
+        )
+
+    async def test_protocol_selection_shows_payment_without_extra_messages(
         self,
     ):
         for code in ("back", "shoulders", "arms"):
@@ -787,10 +1053,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             callback = fake_callback(protocol_code, message=message)
             await select_protocol(callback)
             callback.answer.assert_awaited_once_with()
-            self.assertEqual(message.answer.await_count, 2)
+            message.answer.assert_awaited_once()
             self.assertTrue(
                 any(
-                    marker in message.answer.await_args_list[0].args[0]
+                    marker in message.answer.await_args.args[0]
                     for marker in (
                         "<b>Что входит:</b>",
                         "<b>В комплект входят:</b>",
@@ -798,12 +1064,12 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
             self.assertEqual(
-                message.answer.await_args_list[0].kwargs["parse_mode"],
+                message.answer.await_args.kwargs["parse_mode"],
                 "HTML",
             )
             buttons = [
                 button
-                for row in message.answer.await_args_list[0].kwargs[
+                for row in message.answer.await_args.kwargs[
                     "reply_markup"
                 ].inline_keyboard
                 for button in row
@@ -812,6 +1078,8 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 f"protocol_pay:{protocol_code.removeprefix('protocol_')}",
                 [button.callback_data for button in buttons],
             )
+
+        self.assertIsNone(await get_marketing_consent_status(1001))
 
     async def test_product_descriptions_use_group_titles_and_database_prices(
         self,
@@ -1074,7 +1342,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             unavailable_message.answer.await_args.args[0],
         )
 
-    async def test_all_product_cards_keep_legal_links_and_separate_consent_prompt(
+    async def test_all_product_cards_use_verified_emojis_and_only_legal_links(
         self,
     ):
         product_codes = ("back", "shoulders", "arms", "all")
@@ -1087,12 +1355,18 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             )
 
         messages = {}
+        schedule_reminder = AsyncMock()
         with (
             patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
             patch.object(
                 user_handlers,
                 "get_marketing_consent_status",
                 AsyncMock(return_value=None),
+            ),
+            patch.object(
+                user_handlers,
+                "schedule_purchase_reminder",
+                schedule_reminder,
             ),
         ):
             for code in product_codes:
@@ -1103,8 +1377,8 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 messages[code] = message
 
         for code, message in messages.items():
-            self.assertEqual(message.answer.await_count, 2)
-            card_text = message.answer.await_args_list[0].args[0]
+            message.answer.assert_awaited_once()
+            card_text = message.answer.await_args.args[0]
             self.assertNotIn(
                 "Разрешить присылать редкие напоминания",
                 card_text,
@@ -1117,6 +1391,9 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 "Хочешь получать напоминания",
                 card_text,
             )
+            self.assertIn(PDF_EMOJI, card_text)
+            self.assertIn(FOOD_EMOJI, card_text)
+            self.assertIn(MONEY_EMOJI, card_text)
             self.assertEqual(card_text.count("<a href="), 3)
             self.assertIn(f'href="{OFFER_URL}"', card_text)
             self.assertIn(
@@ -1129,7 +1406,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             card_buttons = [
                 button
-                for row in message.answer.await_args_list[0].kwargs[
+                for row in message.answer.await_args.kwargs[
                     "reply_markup"
                 ].inline_keyboard
                 for button in row
@@ -1143,31 +1420,27 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 [f"protocol_pay:{code}", "protocol_menu"],
             )
 
-            consent_text = message.answer.await_args_list[1].args[0]
-            self.assertEqual(
-                consent_text,
-                "Хочешь получать напоминания о незавершённых покупках "
-                "и предложениях?",
+        schedule_reminder.assert_not_awaited()
+        self.assertIsNone(await get_marketing_consent_status(1001))
+
+    async def test_group_access_uses_shared_lock_custom_emoji(self):
+        await set_protocol_price("back", 1290)
+        await replace_protocol_materials(
+            "back",
+            [{"type": "text", "text": "back", "entities": []}],
+        )
+        with patch.object(
+            user_handlers,
+            "get_configured_group_titles",
+            AsyncMock(return_value={"back": "Back Club"}),
+        ):
+            message = fake_message()
+            await select_protocol(
+                fake_callback("protocol_back", message=message)
             )
-            consent_buttons = [
-                button
-                for row in message.answer.await_args_list[1].kwargs[
-                    "reply_markup"
-                ].inline_keyboard
-                for button in row
-            ]
-            self.assertEqual(
-                [button.text for button in consent_buttons],
-                ["Разрешить напоминания", "Нет, спасибо"],
-            )
-            self.assertEqual(
-                [button.callback_data for button in consent_buttons],
-                [
-                    f"marketing_consent:allow:{code}",
-                    "purchase_reminder:decline",
-                ],
-            )
-            self.assertTrue(all(button.url is None for button in consent_buttons))
+        card_text = message.answer.await_args.args[0]
+        self.assertIn(LOCK_EMOJI, card_text)
+        self.assertIn("«Back Club»", card_text)
 
     async def test_reminder_consent_is_not_requested_after_a_decision(self):
         await set_protocol_price("back", 1290)
@@ -1228,6 +1501,62 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             "Хорошо, не буду присылать напоминания."
         )
 
+    async def test_reminders_are_managed_only_by_explicit_command(self):
+        message = fake_message(text="/reminders")
+        with (
+            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
+            patch.object(
+                user_handlers,
+                "get_marketing_consent_status",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            await user_handlers.purchase_reminder_settings(message)
+        message.answer.assert_awaited_once_with(
+            "Хочешь получать напоминания о незавершённых покупках "
+            "и предложениях?",
+            reply_markup=ANY,
+        )
+        consent_markup = message.answer.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            [
+                button.text
+                for row in consent_markup.inline_keyboard
+                for button in row
+            ],
+            ["Разрешить напоминания", "Нет, спасибо"],
+        )
+
+        enable_message = fake_message()
+        enable_callback = fake_callback(
+            "purchase_reminder:enable",
+            message=enable_message,
+        )
+        with patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True):
+            await user_handlers.enable_purchase_reminders(enable_callback)
+        self.assertTrue(await get_marketing_consent_status(1001))
+
+        enabled_message = fake_message(text="/reminders")
+        with (
+            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
+            patch.object(
+                user_handlers,
+                "get_marketing_consent_status",
+                AsyncMock(return_value=True),
+            ),
+        ):
+            await user_handlers.purchase_reminder_settings(enabled_message)
+        self.assertEqual(
+            [
+                button.callback_data
+                for row in enabled_message.answer.await_args.kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ],
+            ["purchase_reminder:opt_out"],
+        )
+
     async def test_protocol_without_price_or_materials_has_no_pay_button(self):
         message = fake_message()
         callback = fake_callback("protocol_back", message=message)
@@ -1266,8 +1595,89 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_free_guide_delivery_still_uses_legacy_storage(self):
-        bot = SimpleNamespace(send_document=AsyncMock())
+    async def test_get_file_uses_shared_guide_delivery_for_subscribed_user(self):
+        bot = SimpleNamespace(id=123, send_document=AsyncMock())
+        callback = fake_callback("get_file", bot=bot)
+        send_guide = AsyncMock(return_value=GuideDeliveryResult.SENT)
+        with (
+            patch.object(
+                user_handlers,
+                "is_subscribed",
+                AsyncMock(return_value=True),
+            ),
+            patch.object(
+                user_handlers,
+                "send_free_guide",
+                send_guide,
+            ),
+        ):
+            await user_handlers.get_file(callback)
+        send_guide.assert_awaited_once_with(bot, 1001)
+        callback.answer.assert_awaited_once_with("✅")
+
+    async def test_get_file_does_not_deliver_before_subscription(self):
+        bot = SimpleNamespace(id=123, send_document=AsyncMock())
+        callback = fake_callback("get_file", bot=bot)
+        send_guide = AsyncMock()
+        with (
+            patch.object(
+                user_handlers,
+                "is_subscribed",
+                AsyncMock(return_value=False),
+            ),
+            patch.object(user_handlers, "send_free_guide", send_guide),
+        ):
+            await user_handlers.get_file(callback)
+
+        self.assertEqual(
+            callback.message.answer.await_args.args[0],
+            "Чтобы получить бесплатный гайд, подпишись\n"
+            "на мой Telegram-канал.",
+        )
+        self.assertEqual(
+            [button.text for row in callback.message.answer.await_args.kwargs[
+                "reply_markup"
+            ].inline_keyboard for button in row],
+            ["Подписаться на канал", "Проверить подписку"],
+        )
+        send_guide.assert_not_awaited()
+        callback.answer.assert_awaited_once_with()
+
+    async def test_check_sub_repeats_subscription_request_until_confirmed(self):
+        bot = SimpleNamespace(id=123, send_document=AsyncMock())
+        callback = fake_callback("check_sub", bot=bot)
+        with patch.object(
+            user_handlers,
+            "is_subscribed",
+            AsyncMock(return_value=False),
+        ):
+            await user_handlers.check_sub(callback)
+        self.assertEqual(callback.message.answer.await_count, 1)
+        self.assertEqual(
+            callback.message.answer.await_args.kwargs["reply_markup"],
+            only_subscribed_keyboard(),
+        )
+
+    async def test_check_sub_delivers_guide_after_subscription_is_confirmed(self):
+        bot = SimpleNamespace(id=123, send_document=AsyncMock())
+        callback = fake_callback("check_sub", bot=bot)
+        send_guide = AsyncMock(return_value=GuideDeliveryResult.SENT)
+        with (
+            patch.object(
+                user_handlers,
+                "is_subscribed",
+                AsyncMock(return_value=True),
+            ),
+            patch.object(user_handlers, "send_free_guide", send_guide),
+        ):
+            await user_handlers.check_sub(callback)
+
+        send_guide.assert_awaited_once_with(bot, 1001)
+        callback.answer.assert_awaited_once_with("✅")
+        callback.message.answer.assert_not_awaited()
+
+    async def test_invalid_guide_shows_unavailable_without_success_ack(self):
+        bot = SimpleNamespace(id=123, send_document=AsyncMock())
         callback = fake_callback("get_file", bot=bot)
         with (
             patch.object(
@@ -1277,17 +1687,17 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(
                 user_handlers,
-                "load_file",
-                return_value={
-                    "file_id": "free-guide-id",
-                    "file_type": "document",
-                },
+                "send_free_guide",
+                AsyncMock(return_value=GuideDeliveryResult.INVALID_FILE),
             ),
         ):
             await user_handlers.get_file(callback)
-        bot.send_document.assert_awaited_once_with(1001, "free-guide-id")
-        callback.answer.assert_awaited_once_with("✅")
 
+        self.assertEqual(
+            callback.message.answer.await_args.args[0],
+            "Гайд временно недоступен. Попробуй немного позже.",
+        )
+        callback.answer.assert_awaited_once_with()
 
 if __name__ == "__main__":
     unittest.main()

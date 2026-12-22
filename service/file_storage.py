@@ -2,8 +2,30 @@ import json
 import os
 import shutil
 import tempfile
+from typing import Any
 
 from config import LEGACY_STORAGE_FILE, STORAGE_FILE
+
+SUPPORTED_GUIDE_TYPES = frozenset({"document", "photo", "video", "audio"})
+
+
+def is_valid_file_data(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    file_id = data.get("file_id")
+    file_type = data.get("file_type")
+    bot_id = data.get("bot_id")
+    return bool(
+        isinstance(file_id, str)
+        and file_id
+        and file_id == file_id.strip()
+        and isinstance(file_type, str)
+        and file_type in SUPPORTED_GUIDE_TYPES
+        and (
+            bot_id is None
+            or (type(bot_id) is int and bot_id > 0)
+        )
+    )
 
 
 def migrate_legacy_storage():
@@ -37,11 +59,20 @@ def migrate_legacy_storage():
             os.unlink(temporary_path)
 
 
-def save_file(file_id: str, file_type: str):
+def save_file(
+    file_id: str,
+    file_type: str,
+    bot_id: int | None = None,
+):
     data = {
         "file_id": file_id,
-        "file_type": file_type
+        "file_type": file_type,
     }
+    if bot_id is not None:
+        data["bot_id"] = bot_id
+    if not is_valid_file_data(data):
+        raise ValueError("Invalid guide file data")
+
     destination = os.path.abspath(STORAGE_FILE)
     os.makedirs(os.path.dirname(destination), exist_ok=True)
     migrate_legacy_storage()
@@ -68,6 +99,7 @@ def load_file():
     try:
         migrate_legacy_storage()
         with open(STORAGE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
+            data = json.load(f)
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return None
+    return data if is_valid_file_data(data) else None

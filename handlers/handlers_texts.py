@@ -1,5 +1,10 @@
 """User-facing product cards and purchase reminder copy."""
 
+PDF_EMOJI = '<tg-emoji emoji-id="5251558986443932784">📄</tg-emoji>'
+FOOD_EMOJI = '<tg-emoji emoji-id="5224224418707820283">🥗</tg-emoji>'
+LOCK_EMOJI = "🔒"
+MONEY_EMOJI = "💰"
+
 
 BACK_PRODUCT_DESCRIPTION = (
     "<b>🔙 BACK PROTOCOL</b>\n\n"
@@ -9,10 +14,10 @@ BACK_PRODUCT_DESCRIPTION = (
     "• Биомеханика и техника выполнения упражнений.\n"
     "• Прогрессия тренировочных нагрузок.\n\n"
     "<b>Что входит:</b>\n\n"
-    "📄 Тренировочная программа в PDF.\n\n"
-    "🥗 Рекомендации по питанию.\n\n"
+    f"{PDF_EMOJI} Тренировочная программа в PDF.\n\n"
+    f"{FOOD_EMOJI} Рекомендации по питанию.\n\n"
     "{group_section}"
-    "<b>💰 Стоимость: {price}</b>"
+    f"{MONEY_EMOJI} <b>Стоимость: {{price}}</b>"
 )
 
 DELTS_PRODUCT_DESCRIPTION = (
@@ -23,10 +28,10 @@ DELTS_PRODUCT_DESCRIPTION = (
     "• Продуманная биомеханика упражнений.\n"
     "• Системная прогрессия нагрузок.\n\n"
     "<b>Что входит:</b>\n\n"
-    "📄 Тренировочная программа в PDF.\n\n"
-    "🥗 Рекомендации по питанию.\n\n"
+    f"{PDF_EMOJI} Тренировочная программа в PDF.\n\n"
+    f"{FOOD_EMOJI} Рекомендации по питанию.\n\n"
     "{group_section}"
-    "<b>💰 Стоимость: {price}</b>"
+    f"{MONEY_EMOJI} <b>Стоимость: {{price}}</b>"
 )
 
 ARMS_PRODUCT_DESCRIPTION = (
@@ -37,10 +42,10 @@ ARMS_PRODUCT_DESCRIPTION = (
     "• Эффективная техника выполнения упражнений.\n"
     "• Продуманная прогрессия нагрузок.\n\n"
     "<b>Что входит:</b>\n\n"
-    "📄 Тренировочная программа в PDF.\n\n"
-    "🥗 Рекомендации по питанию.\n\n"
+    f"{PDF_EMOJI} Тренировочная программа в PDF.\n\n"
+    f"{FOOD_EMOJI} Рекомендации по питанию.\n\n"
     "{group_section}"
-    "<b>💰 Стоимость: {price}</b>"
+    f"{MONEY_EMOJI} <b>Стоимость: {{price}}</b>"
 )
 
 BUNDLE_PRODUCT_DESCRIPTION = (
@@ -51,8 +56,8 @@ BUNDLE_PRODUCT_DESCRIPTION = (
     "🔙 BACK PROTOCOL — спина.\n\n"
     "🔥 DELTS PROTOCOL — плечи.\n\n"
     "💪 ARMS PROTOCOL — руки.\n\n"
-    "📄 Все три тренировочные программы в PDF.\n\n"
-    "🥗 Рекомендации по питанию.\n\n"
+    f"{PDF_EMOJI} Все три тренировочные программы в PDF.\n\n"
+    f"{FOOD_EMOJI} Рекомендации по питанию.\n\n"
     "{group_section}"
     "{price_section}"
 )

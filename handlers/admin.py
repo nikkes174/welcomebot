@@ -23,7 +23,11 @@ from keyboards import (
     protocol_upload_keyboard,
 )
 from service.file_storage import load_file, save_file
-from service.protocol_materials import extract_material, send_material
+from service.protocol_materials import (
+    extract_material,
+    resolve_bundle_materials,
+    send_material,
+)
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     MAX_SQLITE_INTEGER,
@@ -33,6 +37,7 @@ from service.protocol_storage import (
     get_protocol_materials,
     get_bundle_materials,
     list_protocols,
+    persist_material_file_identities,
     replace_protocol_materials,
     set_protocol_price,
 )
@@ -700,7 +705,44 @@ async def preview_protocol(
     async with upload_locks[callback.from_user.id]:
         await state.clear()
 
-    materials = await get_protocol_materials(code)
+    if code == "all":
+        materials_by_protocol = {
+            protocol_code: await get_protocol_materials(protocol_code)
+            for protocol_code in INDIVIDUAL_PROTOCOL_CODES
+        }
+        if any(not items for items in materials_by_protocol.values()):
+            await callback.message.answer(
+                "Для предпросмотра комплекта нужны материалы всех трёх "
+                "протоколов.",
+                reply_markup=protocol_admin_keyboard(code),
+            )
+            return
+        materials_by_protocol, delivery_items = await resolve_bundle_materials(
+            callback.bot,
+            materials_by_protocol,
+            INDIVIDUAL_PROTOCOL_CODES,
+        )
+        for protocol_code, protocol_materials in materials_by_protocol.items():
+            try:
+                await persist_material_file_identities(
+                    protocol_code,
+                    protocol_materials,
+                )
+            except Exception:
+                logging.exception(
+                    "Could not persist file identities for protocol %s "
+                    "during bundle preview",
+                    protocol_code,
+                )
+        materials = [
+            item["material"]
+            for item in delivery_items
+            if isinstance(item, dict)
+            and isinstance(item.get("material"), dict)
+        ]
+    else:
+        materials = await get_protocol_materials(code)
+
     if not materials:
         await callback.message.answer(
             f"В протоколе «{PROTOCOL_NAMES[code]}» пока нет материалов.",
@@ -803,15 +845,35 @@ async def handle_admin_file(
         ):
             return
         if message.document:
-            save_file(message.document.file_id, "document")
+            file_id, file_type = message.document.file_id, "document"
         elif message.video:
-            save_file(message.video.file_id, "video")
+            file_id, file_type = message.video.file_id, "video"
         elif message.audio:
-            save_file(message.audio.file_id, "audio")
+            file_id, file_type = message.audio.file_id, "audio"
         elif message.photo:
-            save_file(message.photo[-1].file_id, "photo")
+            file_id, file_type = message.photo[-1].file_id, "photo"
         else:
             await message.answer("Отправь документ, видео, фото или аудио.")
+            return
+
+        bot_id = getattr(message.bot, "id", None)
+        if type(bot_id) is not int or bot_id <= 0:
+            await message.answer(
+                "Не удалось определить бота. Предыдущий файл не изменён."
+            )
+            return
+        try:
+            await asyncio.to_thread(
+                save_file,
+                file_id,
+                file_type,
+                bot_id,
+            )
+        except Exception:
+            logging.exception("Could not save the newly uploaded free guide")
+            await message.answer(
+                "Не удалось сохранить гайд. Предыдущий файл не изменён."
+            )
             return
 
         await state.clear()

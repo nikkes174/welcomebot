@@ -3,10 +3,10 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 
 from aiogram import F, Router, types
+from aiogram.filters import Command
 from aiogram.types import LinkPreviewOptions
 
 from config import (
-    CHANNEL_LINK,
     OFFER_URL,
     PERSONAL_DATA_CONSENT_URL,
     PRIVACY_POLICY_URL,
@@ -15,6 +15,8 @@ from config import (
     PURCHASE_REMINDER_ENABLED,
 )
 from handlers.handlers_texts import (
+    LOCK_EMOJI,
+    MONEY_EMOJI,
     PURCHASE_REMINDER_CONSENT_TEXT,
     PRODUCT_DESCRIPTION_TEMPLATES,
 )
@@ -25,6 +27,7 @@ from keyboards import (
     format_protocol_price,
     protocol_detail_keyboard,
     purchase_reminder_consent_keyboard,
+    purchase_reminder_settings_keyboard,
     payment_confirmation_keyboard,
 )
 from service.group_access import get_configured_group_titles
@@ -41,7 +44,11 @@ from service.protocol_storage import (
     get_protocol_materials,
     list_protocols,
 )
-from service.file_storage import load_file
+from service.free_guide import (
+    GUIDE_UNAVAILABLE_TEXT,
+    GuideDeliveryResult,
+    send_free_guide,
+)
 from service.scheduled_messages_storage import (
     get_marketing_consent_status,
     schedule_purchase_reminder,
@@ -88,9 +95,9 @@ def _product_description(
         ]
         if configured_titles:
             heading = (
-                "🔒 Доступ ко всем трём закрытым группам:"
+                f"{LOCK_EMOJI} Доступ ко всем трём закрытым группам:"
                 if len(configured_titles) == len(INDIVIDUAL_PROTOCOL_CODES)
-                else "🔒 Доступ к закрытым группам:"
+                else f"{LOCK_EMOJI} Доступ к закрытым группам:"
             )
             group_section = (
                 f"{heading}\n\n"
@@ -118,12 +125,14 @@ def _product_description(
             savings_text = f"{savings:,}".replace(",", " ")
             price_section = (
                 f"Обычная стоимость: <s>{ordinary_price} ₽</s>\n\n"
-                f"<b>💰 Стоимость комплекта: {format_amount(price_rub)}</b>\n\n"
+                f"{MONEY_EMOJI} <b>Стоимость комплекта: "
+                f"{format_amount(price_rub)}</b>\n\n"
                 f"<b>🔥 Твоя экономия: {savings_text} ₽</b>"
             )
         else:
             price_section = (
-                f"<b>💰 Стоимость комплекта: {format_amount(price_rub)}</b>"
+                f"{MONEY_EMOJI} <b>Стоимость комплекта: "
+                f"{format_amount(price_rub)}</b>"
             )
         return PRODUCT_DESCRIPTION_TEMPLATES[protocol_code].format(
             group_section=group_section,
@@ -133,7 +142,7 @@ def _product_description(
     group_section = ""
     if group_titles.get(protocol_code):
         group_section = (
-            "🔒 Доступ к закрытой группе "
+            f"{LOCK_EMOJI} Доступ к закрытой группе "
             f"«{escape(group_titles[protocol_code], quote=True)}».\n\n"
         )
     return PRODUCT_DESCRIPTION_TEMPLATES[protocol_code].format(
@@ -293,16 +302,6 @@ async def select_protocol(callback: types.CallbackQuery):
         ),
     )
 
-    if (
-        can_pay
-        and PURCHASE_REMINDER_ENABLED
-        and reminder_consent is None
-    ):
-        await callback.message.answer(
-            PURCHASE_REMINDER_CONSENT_TEXT,
-            reply_markup=purchase_reminder_consent_keyboard(protocol_code),
-        )
-
 
 @router.callback_query(F.data.startswith("marketing_consent:allow:"))
 async def allow_marketing_reminders(callback: types.CallbackQuery):
@@ -338,6 +337,55 @@ async def allow_marketing_reminders(callback: types.CallbackQuery):
     except Exception:
         logging.debug(
             "Could not remove reminder-consent keyboard for user %s",
+            callback.from_user.id,
+            exc_info=True,
+        )
+
+
+@router.message(Command("reminders"))
+async def purchase_reminder_settings(message: types.Message):
+    if not PURCHASE_REMINDER_ENABLED:
+        await message.answer("Напоминания сейчас недоступны.")
+        return
+
+    try:
+        allowed = await get_marketing_consent_status(message.from_user.id)
+    except Exception:
+        logging.exception(
+            "Could not read purchase-reminder settings for user %s",
+            message.from_user.id,
+        )
+        await message.answer(
+            "Не удалось загрузить настройки напоминаний. Попробуй позже."
+        )
+        return
+
+    if allowed is True:
+        await message.answer(
+            "Напоминания включены.",
+            reply_markup=purchase_reminder_settings_keyboard(True),
+        )
+        return
+
+    await message.answer(
+        PURCHASE_REMINDER_CONSENT_TEXT,
+        reply_markup=purchase_reminder_consent_keyboard(),
+    )
+
+
+@router.callback_query(F.data == "purchase_reminder:enable")
+async def enable_purchase_reminders(callback: types.CallbackQuery):
+    if not PURCHASE_REMINDER_ENABLED:
+        await callback.answer("Напоминания сейчас недоступны.")
+        return
+
+    await set_marketing_consent(callback.from_user.id, True)
+    await callback.answer("Напоминания включены.")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        logging.debug(
+            "Could not remove reminder-settings keyboard for user %s",
             callback.from_user.id,
             exc_info=True,
         )
@@ -525,70 +573,29 @@ async def redeliver_protocol(callback: types.CallbackQuery):
 
 @router.callback_query(F.data == "get_file")
 async def get_file(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-
-    # ❌ не подписан
-    if not await is_subscribed(callback.bot, user_id):
-        await callback.message.answer(
-            "❌ Я не вижу твою подписку.\n"
-            "Подпишись на канал и нажми «Подписался».\n"
-            f"{CHANNEL_LINK}",
-            reply_markup=only_subscribed_keyboard()
-        )
-        await callback.answer()
-        return
-
-    # ✅ подписан — отправляем файл
-    file_data = load_file()
-    if not file_data:
-        await callback.message.answer("⚠️ Файл пока не загружен")
-        await callback.answer()
-        return
-
-    file_id = file_data["file_id"]
-    file_type = file_data["file_type"]
-
-    if file_type == "document":
-        await callback.bot.send_document(user_id, file_id)
-    elif file_type == "video":
-        await callback.bot.send_video(user_id, file_id)
-    elif file_type == "audio":
-        await callback.bot.send_audio(user_id, file_id)
-    elif file_type == "photo":
-        await callback.bot.send_photo(user_id, file_id)
-
-    await callback.answer("✅")
+    await _handle_free_guide_request(callback)
 
 
 @router.callback_query(F.data == "check_sub")
 async def check_sub(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
+    await _handle_free_guide_request(callback)
 
+
+async def _handle_free_guide_request(callback: types.CallbackQuery) -> None:
+    user_id = callback.from_user.id
     if not await is_subscribed(callback.bot, user_id):
         await callback.message.answer(
-            "❌ Я всё ещё не вижу твою подписку.\n"
-            "Подпишись на канал и дождись принятия заявки."
+            "Чтобы получить бесплатный гайд, подпишись\n"
+            "на мой Telegram-канал.",
+            reply_markup=only_subscribed_keyboard(),
         )
         await callback.answer()
         return
 
-    # если подписка уже есть — сразу файл
-    file_data = load_file()
-    if not file_data:
-        await callback.message.answer("⚠️ Файл пока не загружен")
-        await callback.answer()
+    result = await send_free_guide(callback.bot, user_id)
+    if result is GuideDeliveryResult.SENT:
+        await callback.answer("✅")
         return
 
-    file_id = file_data["file_id"]
-    file_type = file_data["file_type"]
-
-    if file_type == "document":
-        await callback.bot.send_document(user_id, file_id)
-    elif file_type == "video":
-        await callback.bot.send_video(user_id, file_id)
-    elif file_type == "audio":
-        await callback.bot.send_audio(user_id, file_id)
-    elif file_type == "photo":
-        await callback.bot.send_photo(user_id, file_id)
-
-    await callback.answer("✅")
+    await callback.message.answer(GUIDE_UNAVAILABLE_TEXT)
+    await callback.answer()

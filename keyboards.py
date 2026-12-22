@@ -2,7 +2,7 @@ from typing import Optional
 
 from aiogram.types import InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from config import CONTACT_URL
+from config import CHANNEL_LINK, CONTACT_URL
 from service.protocol_storage import PROTOCOL_NAMES, list_protocols
 
 
@@ -21,7 +21,7 @@ def start_keyboard():
     kb.add(
         InlineKeyboardButton(
             text="Подписаться на канал",
-            callback_data="check_sub",
+            url=CHANNEL_LINK,
             icon_custom_emoji_id="5242461751789757679"
         )
     )
@@ -145,12 +145,18 @@ def protocol_detail_keyboard(
     return kb.as_markup()
 
 
-def purchase_reminder_consent_keyboard(protocol_code: str):
+def purchase_reminder_consent_keyboard(
+    protocol_code: Optional[str] = None,
+):
     kb = InlineKeyboardBuilder()
     kb.add(
         InlineKeyboardButton(
             text="Разрешить напоминания",
-            callback_data=f"marketing_consent:allow:{protocol_code}",
+            callback_data=(
+                f"marketing_consent:allow:{protocol_code}"
+                if protocol_code
+                else "purchase_reminder:enable"
+            ),
         )
     )
     kb.add(
@@ -160,6 +166,20 @@ def purchase_reminder_consent_keyboard(protocol_code: str):
         )
     )
     kb.adjust(1)
+    return kb.as_markup()
+
+
+def purchase_reminder_settings_keyboard(allowed: bool):
+    if not allowed:
+        return purchase_reminder_consent_keyboard()
+
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="Не присылать напоминания",
+            callback_data="purchase_reminder:opt_out",
+        )
+    )
     return kb.as_markup()
 
 
@@ -344,7 +364,14 @@ def only_subscribed_keyboard():
     kb = InlineKeyboardBuilder()
     kb.add(
         InlineKeyboardButton(
-            text="✅ Подписался",
+            text="Подписаться на канал",
+            url=CHANNEL_LINK,
+            icon_custom_emoji_id="5242461751789757679",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="Проверить подписку",
             callback_data="check_sub"
         )
     )

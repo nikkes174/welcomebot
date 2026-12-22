@@ -281,6 +281,33 @@ async def resolve_material_file_identities(
     return resolved_items
 
 
+async def resolve_bundle_materials(
+    bot: Optional[Bot],
+    materials_by_protocol: dict[str, list[dict]],
+    protocol_codes: tuple[str, ...],
+) -> tuple[dict[str, list[dict]], list[dict]]:
+    """Resolve identities and compose bundle items in first-seen order."""
+    identity_cache: dict[str, Optional[dict]] = {}
+    resolved_by_protocol = {}
+    for protocol_code in protocol_codes:
+        resolved_by_protocol[protocol_code] = (
+            await resolve_material_file_identities(
+                bot,
+                materials_by_protocol.get(protocol_code, []),
+                identity_cache,
+            )
+        )
+
+    delivery_items = deduplicate_bundle_items(
+        [
+            {"protocol_code": protocol_code, "material": material}
+            for protocol_code in protocol_codes
+            for material in resolved_by_protocol[protocol_code]
+        ]
+    )
+    return resolved_by_protocol, delivery_items
+
+
 async def send_material(bot: Bot, chat_id: int, material: dict):
     media_type = material["type"]
     if media_type == "text":

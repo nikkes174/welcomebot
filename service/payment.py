@@ -14,8 +14,8 @@ from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 from service import payment_storage
 from service.group_access import send_group_access_message
 from service.protocol_materials import (
-    deduplicate_bundle_items,
     deduplicate_pending_bundle_items,
+    resolve_bundle_materials,
     resolve_material_file_identities,
     send_material,
 )
@@ -117,8 +117,7 @@ class PaymentService:
         if protocol["price_rub"] <= 0:
             raise PaymentUnavailable("Для протокола не установлена цена.")
 
-        snapshot = {}
-        identity_cache = {}
+        raw_snapshot = {}
         for code in codes:
             materials = await get_protocol_materials(code)
             if not materials:
@@ -126,24 +125,27 @@ class PaymentService:
                     f"Материалы протокола «{PROTOCOL_NAMES[code]}» "
                     "пока недоступны."
                 )
-            materials = await resolve_material_file_identities(
-                bot,
-                materials,
-                identity_cache,
-            )
-            if bot is not None:
-                await persist_material_file_identities(code, materials)
-            snapshot[code] = materials
+            raw_snapshot[code] = materials
 
-        delivery_materials = None
         if protocol_code == "all":
-            delivery_materials = deduplicate_bundle_items(
-                [
-                    {"protocol_code": code, "material": material}
-                    for code in INDIVIDUAL_PROTOCOL_CODES
-                    for material in snapshot[code]
-                ]
+            snapshot, delivery_materials = await resolve_bundle_materials(
+                bot,
+                raw_snapshot,
+                INDIVIDUAL_PROTOCOL_CODES,
             )
+        else:
+            code = codes[0]
+            snapshot = {
+                code: await resolve_material_file_identities(
+                    bot,
+                    raw_snapshot[code],
+                )
+            }
+            delivery_materials = None
+
+        if bot is not None:
+            for code, materials in snapshot.items():
+                await persist_material_file_identities(code, materials)
         return protocol["price_rub"], snapshot, delivery_materials
 
     def _request_payload(
@@ -482,15 +484,14 @@ class PaymentService:
         if stored_delivery:
             return stored_delivery
 
-        identity_cache = {}
-        materials_by_protocol = {}
-        for code in INDIVIDUAL_PROTOCOL_CODES:
-            materials = await resolve_material_file_identities(
+        materials_by_protocol, delivery_materials = (
+            await resolve_bundle_materials(
                 self._active_bot,
-                order["materials"].get(code, []),
-                identity_cache,
+                order["materials"],
+                INDIVIDUAL_PROTOCOL_CODES,
             )
-            materials_by_protocol[code] = materials
+        )
+        for code, materials in materials_by_protocol.items():
             if self._active_bot is not None:
                 try:
                     await persist_material_file_identities(code, materials)
@@ -500,13 +501,6 @@ class PaymentService:
                         code,
                     )
 
-        delivery_materials = deduplicate_bundle_items(
-            [
-                {"protocol_code": code, "material": material}
-                for code in INDIVIDUAL_PROTOCOL_CODES
-                for material in materials_by_protocol[code]
-            ]
-        )
         try:
             await payment_storage.update_order_materials_snapshot(
                 order["order_id"],

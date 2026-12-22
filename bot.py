@@ -32,6 +32,7 @@ async def on_startup(bot: Bot, admin_ids: list[int]):
         print("CHANNEL ERROR:", e)
     commands = [
         BotCommand(command="start", description="Перезапуск бота"),
+        BotCommand(command="reminders", description="Настройки напоминаний"),
         BotCommand(command="admin", description="Панель админа"),
     ]
 
