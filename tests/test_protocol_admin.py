@@ -200,6 +200,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 "DELTS PROTOCOL | 1 590 ₽",
                 "ARMS PROTOCOL | 990 ₽",
                 "Купить всё | 3 490 ₽",
+                "Мои группы",
             ],
         )
         self.assertEqual(
@@ -209,8 +210,21 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 "protocol_shoulders",
                 "protocol_arms",
                 "protocol_all",
+                "my_groups",
             ],
         )
+        my_groups = buttons[-1]
+        self.assertEqual(my_groups.text, "Мои группы")
+        self.assertIsNone(my_groups.icon_custom_emoji_id)
+        self.assertIsNone(my_groups.style)
+
+        start_callbacks = [
+            button.callback_data
+            for row in start_keyboard().inline_keyboard
+            for button in row
+        ]
+        self.assertNotIn("my_groups", start_callbacks)
+        self.assertIn("buy_protocol", start_callbacks)
 
         message = fake_message()
         callback = fake_callback("buy_protocol", message=message)
@@ -255,16 +269,33 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(any(char in button.text for char in "💳💰✅"))
 
-        my_groups = next(
-            button
-            for row in start_keyboard().inline_keyboard
-            for button in row
-            if button.callback_data == "my_groups"
-        )
-        self.assertEqual(my_groups.text, "Мои группы")
+    async def test_start_message_uses_exact_requested_copy(self):
+        message = fake_message()
+        await user_handlers.start(message)
+
         self.assertEqual(
-            my_groups.icon_custom_emoji_id,
-            "5242409224339725159",
+            message.answer.await_args.args[0],
+            "Добро пожаловать в <b>SHURA.FITS</b> 🔥\n\n"
+            "Здесь ты можешь приобрести авторские тренировочные протоколы "
+            "для развития:\n\n"
+            "<b>• СПИНЫ (BACK)</b>\n"
+            "<b>• ПЛЕЧ (DELTS)</b>\n"
+            "<b>• РУК (ARMS)</b>\n\n"
+            "Это полноценные системы тренировок с продуманной методикой, "
+            "биомеханикой, техникой упражнений и прогрессией нагрузок.\n\n"
+            "А ещё я подготовил для тебя подарок 🎁 — бесплатный гайд лично "
+            "от меня!\n\n"
+            "Чтобы его получить, подпишись на мой <b>ТГ - канал.</b>\n\n"
+            "Рад видеть тебя здесь! Поехали строить тело, которым будешь "
+            "гордиться 🫱🏾‍🫲🏻",
+        )
+        self.assertEqual(
+            message.answer.await_args.kwargs["parse_mode"],
+            "HTML",
+        )
+        self.assertEqual(
+            message.answer.await_args.kwargs["reply_markup"],
+            start_keyboard(),
         )
 
     async def test_invalid_price_does_not_replace_existing_value(self):
@@ -642,7 +673,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             "animation",
             "video_note",
         ):
-            media = SimpleNamespace(file_id=f"{media_type}-id")
+            media = SimpleNamespace(
+                file_id=f"{media_type}-id",
+                file_unique_id=f"{media_type}-unique-id",
+            )
             value = [media] if media_type == "photo" else media
             message = SimpleNamespace(
                 text=None,
@@ -653,6 +687,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             material = extract_material(message)
             self.assertEqual(material["type"], media_type)
             self.assertEqual(material["file_id"], f"{media_type}-id")
+            self.assertEqual(
+                material["file_unique_id"],
+                f"{media_type}-unique-id",
+            )
 
     async def test_guide_storage_migrates_without_overwriting_and_remains_usable(
         self,

@@ -106,25 +106,20 @@ def _product_description(
 
 @router.message(F.text == "/start")
 async def start(message: types.Message):
-    user = message.from_user
-
-    name = escape(
-        f"@{user.username}" if user.username else user.first_name
-    )
-
     text = (
-        f'{name}, привет! '
-        '<tg-emoji emoji-id="5309882984466228650">👋</tg-emoji>\n\n'
-
-        f"В боте ты можешь приобрести интенсивы "
-        f"{PROTOCOL_NAMES['back']}, {PROTOCOL_NAMES['shoulders']} "
-        f"и {PROTOCOL_NAMES['arms']} "
-        '<tg-emoji emoji-id="5287537811518399157">💪</tg-emoji>\n\n'
-
-        'А также забрать подарок лично от меня.\n'
-        'Чтобы получить гайд — подпишись на канал.\n\n'
-
-        f"{CHANNEL_LINK}"
+        "Добро пожаловать в <b>SHURA.FITS</b> 🔥\n\n"
+        "Здесь ты можешь приобрести авторские тренировочные протоколы "
+        "для развития:\n\n"
+        "<b>• СПИНЫ (BACK)</b>\n"
+        "<b>• ПЛЕЧ (DELTS)</b>\n"
+        "<b>• РУК (ARMS)</b>\n\n"
+        "Это полноценные системы тренировок с продуманной методикой, "
+        "биомеханикой, техникой упражнений и прогрессией нагрузок.\n\n"
+        "А ещё я подготовил для тебя подарок 🎁 — бесплатный гайд лично "
+        "от меня!\n\n"
+        "Чтобы его получить, подпишись на мой <b>ТГ - канал.</b>\n\n"
+        "Рад видеть тебя здесь! Поехали строить тело, которым будешь "
+        "гордиться 🫱🏾‍🫲🏻"
     )
 
     await message.answer(

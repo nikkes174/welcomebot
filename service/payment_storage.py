@@ -6,6 +6,7 @@ import uuid
 from typing import Any, Optional
 
 from config import PROTOCOL_DB_PATH
+from service.protocol_materials import deduplicate_bundle_items
 from service.protocol_storage import INDIVIDUAL_PROTOCOL_CODES, PROTOCOL_CODES
 
 
@@ -57,6 +58,12 @@ def _order_from_row(row: Optional[sqlite3.Row]) -> Optional[dict]:
     result["request_payload"] = json.loads(
         result.pop("request_payload_json")
     )
+    delivery_materials_json = result.pop("delivery_materials_json", None)
+    result["delivery_materials"] = (
+        json.loads(delivery_materials_json)
+        if delivery_materials_json
+        else None
+    )
     return result
 
 
@@ -85,6 +92,7 @@ async def initialize_payment_storage() -> None:
                 confirmation_url TEXT,
                 status TEXT NOT NULL,
                 materials_json TEXT NOT NULL,
+                delivery_materials_json TEXT,
                 request_payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 paid_at TEXT,
@@ -146,6 +154,17 @@ async def initialize_payment_storage() -> None:
             );
             """
         )
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(payment_orders)"
+            ).fetchall()
+        }
+        if "delivery_materials_json" not in columns:
+            connection.execute(
+                "ALTER TABLE payment_orders "
+                "ADD COLUMN delivery_materials_json TEXT"
+            )
 
     await asyncio.to_thread(_with_connection, operation)
 
@@ -159,6 +178,7 @@ async def create_order(
     materials: dict[str, list[dict]],
     idempotency_key: str,
     request_payload: dict,
+    delivery_materials: Optional[list[dict]] = None,
 ) -> dict:
     if protocol_code not in PROTOCOL_CODES:
         raise ValueError("Unknown protocol")
@@ -166,6 +186,10 @@ async def create_order(
         raise ValueError("Payment amount must be a positive integer")
     if any(code not in INDIVIDUAL_PROTOCOL_CODES for code in materials):
         raise ValueError("Invalid material snapshot")
+    if delivery_materials is not None and (
+        protocol_code != "all" or not isinstance(delivery_materials, list)
+    ):
+        raise ValueError("Invalid bundle delivery snapshot")
 
     def operation(connection):
         connection.execute("BEGIN IMMEDIATE")
@@ -209,9 +233,9 @@ async def create_order(
                 INSERT INTO payment_orders (
                     order_id, user_id, protocol_code, amount_rub, currency,
                     idempotency_key, status, materials_json,
-                    request_payload_json
+                    delivery_materials_json, request_payload_json
                 )
-                VALUES (?, ?, ?, ?, 'RUB', ?, 'creating', ?, ?)
+                VALUES (?, ?, ?, ?, 'RUB', ?, 'creating', ?, ?, ?)
                 """,
                 (
                     order_id,
@@ -220,6 +244,11 @@ async def create_order(
                     amount_rub,
                     idempotency_key,
                     _dump(materials),
+                    (
+                        _dump(delivery_materials)
+                        if delivery_materials is not None
+                        else None
+                    ),
                     _dump(request_payload),
                 ),
             )
@@ -234,6 +263,38 @@ async def create_order(
             raise
 
     return await asyncio.to_thread(_with_connection, operation)
+
+
+async def update_order_materials_snapshot(
+    order_id: str,
+    materials: dict[str, list[dict]],
+    delivery_materials: Optional[list[dict]] = None,
+) -> None:
+    if any(code not in INDIVIDUAL_PROTOCOL_CODES for code in materials):
+        raise ValueError("Invalid material snapshot")
+
+    def operation(connection):
+        connection.execute(
+            """
+            UPDATE payment_orders
+            SET materials_json = ?,
+                delivery_materials_json = COALESCE(
+                    ?, delivery_materials_json
+                )
+            WHERE order_id = ?
+            """,
+            (
+                _dump(materials),
+                (
+                    _dump(delivery_materials)
+                    if delivery_materials is not None
+                    else None
+                ),
+                order_id,
+            ),
+        )
+
+    await asyncio.to_thread(_with_connection, operation)
 
 
 async def get_order(order_id: str) -> Optional[dict]:
@@ -352,7 +413,11 @@ async def update_order_status(
     return await asyncio.to_thread(_with_connection, operation)
 
 
-async def mark_order_paid(order_id: str, payment_id: str) -> Optional[dict]:
+async def mark_order_paid(
+    order_id: str,
+    payment_id: str,
+    delivery_materials_snapshot: Optional[list[dict]] = None,
+) -> Optional[dict]:
     def operation(connection):
         connection.execute("BEGIN IMMEDIATE")
         try:
@@ -395,14 +460,31 @@ async def mark_order_paid(order_id: str, payment_id: str) -> Optional[dict]:
 
             if row["status"] != "succeeded":
                 delivery_id = uuid.uuid4().hex
-                delivery_materials = [
-                    {
-                        "protocol_code": code,
-                        "material": material,
-                    }
-                    for code in granted_codes
-                    for material in materials_by_protocol[code]
-                ]
+                if (
+                    row["protocol_code"] == "all"
+                    and delivery_materials_snapshot is not None
+                ):
+                    delivery_materials = delivery_materials_snapshot
+                elif (
+                    row["protocol_code"] == "all"
+                    and row["delivery_materials_json"]
+                ):
+                    delivery_materials = json.loads(
+                        row["delivery_materials_json"]
+                    )
+                else:
+                    delivery_materials = [
+                        {
+                            "protocol_code": code,
+                            "material": material,
+                        }
+                        for code in granted_codes
+                        for material in materials_by_protocol[code]
+                    ]
+                    if row["protocol_code"] == "all":
+                        delivery_materials = deduplicate_bundle_items(
+                            delivery_materials
+                        )
                 connection.execute(
                     """
                     INSERT INTO material_deliveries (
@@ -531,6 +613,8 @@ async def create_redelivery(
                     purchases[code]["materials_json"]
                 )
             ]
+            if protocol_code == "all":
+                materials = deduplicate_bundle_items(materials)
             delivery_id = uuid.uuid4().hex
             connection.execute(
                 """
@@ -561,6 +645,54 @@ async def create_redelivery(
     return await asyncio.to_thread(_with_connection, operation)
 
 
+async def get_protocol_purchase_materials(
+    user_id: int,
+    protocol_codes: tuple[str, ...],
+) -> dict[str, list[dict]]:
+    if any(code not in INDIVIDUAL_PROTOCOL_CODES for code in protocol_codes):
+        raise ValueError("Unknown protocol")
+
+    def operation(connection):
+        if not protocol_codes:
+            return {}
+        placeholders = ",".join("?" for _ in protocol_codes)
+        rows = connection.execute(
+            f"""
+            SELECT protocol_code, materials_json
+            FROM protocol_purchases
+            WHERE user_id = ? AND protocol_code IN ({placeholders})
+            """,
+            (user_id, *protocol_codes),
+        ).fetchall()
+        return {
+            row["protocol_code"]: json.loads(row["materials_json"])
+            for row in rows
+        }
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def update_protocol_purchase_materials(
+    user_id: int,
+    protocol_code: str,
+    materials: list[dict],
+) -> None:
+    if protocol_code not in INDIVIDUAL_PROTOCOL_CODES:
+        raise ValueError("Unknown protocol")
+
+    def operation(connection):
+        connection.execute(
+            """
+            UPDATE protocol_purchases
+            SET materials_json = ?
+            WHERE user_id = ? AND protocol_code = ?
+            """,
+            (_dump(materials), user_id, protocol_code),
+        )
+
+    await asyncio.to_thread(_with_connection, operation)
+
+
 async def get_delivery(delivery_id: str) -> Optional[dict]:
     def operation(connection):
         row = connection.execute(
@@ -570,6 +702,23 @@ async def get_delivery(delivery_id: str) -> Optional[dict]:
         return _delivery_from_row(row)
 
     return await asyncio.to_thread(_with_connection, operation)
+
+
+async def update_delivery_materials(
+    delivery_id: str,
+    materials: list[dict],
+) -> None:
+    def operation(connection):
+        connection.execute(
+            """
+            UPDATE material_deliveries
+            SET materials_json = ?
+            WHERE delivery_id = ? AND status IN ('pending', 'sending')
+            """,
+            (_dump(materials), delivery_id),
+        )
+
+    await asyncio.to_thread(_with_connection, operation)
 
 
 async def mark_delivery_started(delivery_id: str) -> Optional[dict]:

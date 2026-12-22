@@ -19,14 +19,6 @@ def start_keyboard():
 
     kb.add(
         InlineKeyboardButton(
-            text="Мои группы",
-            callback_data="my_groups",
-            icon_custom_emoji_id="5242409224339725159",
-        )
-    )
-
-    kb.add(
-        InlineKeyboardButton(
             text="Подписаться на канал",
             callback_data="check_sub",
             icon_custom_emoji_id="5242461751789757679"
@@ -105,6 +97,13 @@ async def protocols_keyboard():
                 f"{format_protocol_price(prices.get('all'))}"
             ),
             callback_data="protocol_all",
+        )
+    )
+
+    kb.add(
+        InlineKeyboardButton(
+            text="Мои группы",
+            callback_data="my_groups",
         )
     )
 

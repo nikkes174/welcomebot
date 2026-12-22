@@ -5,6 +5,7 @@ import sqlite3
 from typing import Any, Optional
 
 from config import PROTOCOL_DB_PATH
+from service.protocol_materials import deduplicate_bundle_items
 
 
 PROTOCOL_NAMES = {
@@ -85,19 +86,10 @@ def _bundle_materials(connection: sqlite3.Connection) -> list[dict]:
         for row in rows
     }
     bundle = []
-    seen = set()
     for code in INDIVIDUAL_PROTOCOL_CODES:
         for material in materials_by_code.get(code, []):
-            identity = json.dumps(
-                material,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            if identity not in seen:
-                seen.add(identity)
-                bundle.append(material)
-    return bundle
+            bundle.append(material)
+    return deduplicate_bundle_items(bundle)
 
 
 async def initialize_protocol_storage() -> None:
@@ -187,6 +179,73 @@ async def replace_protocol_materials(
         )
         if cursor.rowcount != 1:
             raise ValueError("Unknown protocol")
+
+    await asyncio.to_thread(_with_connection, operation)
+
+
+async def persist_material_file_identities(
+    code: str,
+    materials: list[dict],
+) -> None:
+    _validate_code(code)
+    if code == "all":
+        raise ValueError("Bundle materials are composed from protocols")
+
+    identities_by_file_id = {}
+    for material in materials:
+        if not isinstance(material, dict):
+            continue
+        file_id = material.get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            continue
+        identity = {}
+        file_unique_id = material.get("file_unique_id")
+        if isinstance(file_unique_id, str) and file_unique_id:
+            identity["file_unique_id"] = file_unique_id
+        file_sha256 = material.get("file_sha256")
+        if isinstance(file_sha256, str) and file_sha256:
+            identity["file_sha256"] = file_sha256
+        if identity:
+            identities_by_file_id[file_id] = identity
+
+    if not identities_by_file_id:
+        return
+
+    def operation(connection):
+        row = connection.execute(
+            "SELECT materials_json FROM protocols WHERE code = ?",
+            (code,),
+        ).fetchone()
+        if row is None:
+            return
+        stored_materials = json.loads(row["materials_json"])
+        changed = False
+        for material in stored_materials:
+            if not isinstance(material, dict):
+                continue
+            identity = identities_by_file_id.get(material.get("file_id"))
+            if identity is None:
+                continue
+            for key, value in identity.items():
+                if not material.get(key):
+                    material[key] = value
+                    changed = True
+        if changed:
+            connection.execute(
+                """
+                UPDATE protocols
+                SET materials_json = ?
+                WHERE code = ?
+                """,
+                (
+                    json.dumps(
+                        stored_materials,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    code,
+                ),
+            )
 
     await asyncio.to_thread(_with_connection, operation)
 

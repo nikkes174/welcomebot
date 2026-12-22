@@ -13,12 +13,18 @@ from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 
 from service import payment_storage
 from service.group_access import send_group_access_message
-from service.protocol_materials import send_material
+from service.protocol_materials import (
+    deduplicate_bundle_items,
+    deduplicate_pending_bundle_items,
+    resolve_material_file_identities,
+    send_material,
+)
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     PROTOCOL_NAMES,
     get_protocol,
     get_protocol_materials,
+    persist_material_file_identities,
 )
 
 
@@ -85,7 +91,8 @@ class PaymentService:
     async def _material_snapshot(
         self,
         protocol_code: str,
-    ) -> tuple[int, dict[str, list[dict]]]:
+        bot: Optional[Bot] = None,
+    ) -> tuple[int, dict[str, list[dict]], Optional[list[dict]]]:
         if protocol_code == "all":
             protocol = await get_protocol("all")
             codes = INDIVIDUAL_PROTOCOL_CODES
@@ -99,6 +106,7 @@ class PaymentService:
             raise PaymentUnavailable("Для протокола не установлена цена.")
 
         snapshot = {}
+        identity_cache = {}
         for code in codes:
             materials = await get_protocol_materials(code)
             if not materials:
@@ -106,8 +114,25 @@ class PaymentService:
                     f"Материалы протокола «{PROTOCOL_NAMES[code]}» "
                     "пока недоступны."
                 )
+            materials = await resolve_material_file_identities(
+                bot,
+                materials,
+                identity_cache,
+            )
+            if bot is not None:
+                await persist_material_file_identities(code, materials)
             snapshot[code] = materials
-        return protocol["price_rub"], snapshot
+
+        delivery_materials = None
+        if protocol_code == "all":
+            delivery_materials = deduplicate_bundle_items(
+                [
+                    {"protocol_code": code, "material": material}
+                    for code in INDIVIDUAL_PROTOCOL_CODES
+                    for material in snapshot[code]
+                ]
+            )
+        return protocol["price_rub"], snapshot, delivery_materials
 
     def _request_payload(
         self,
@@ -155,8 +180,15 @@ class PaymentService:
                 raise RuntimeError("Telegram bot has no username")
             self._bot_return_url = f"https://t.me/{me.username}"
 
-    async def _create_new_order(self, user_id: int, protocol_code: str) -> dict:
-        amount_rub, materials = await self._material_snapshot(protocol_code)
+    async def _create_new_order(
+        self,
+        user_id: int,
+        protocol_code: str,
+        bot: Optional[Bot] = None,
+    ) -> dict:
+        amount_rub, materials, delivery_materials = (
+            await self._material_snapshot(protocol_code, bot)
+        )
         order_id = uuid.uuid4().hex
         try:
             return await payment_storage.create_order(
@@ -169,6 +201,7 @@ class PaymentService:
                 request_payload=self._request_payload(
                     order_id, user_id, protocol_code, amount_rub,
                 ),
+                delivery_materials=delivery_materials,
             )
         except payment_storage.OverlappingActiveOrder:
             raise PaymentUnavailable(
@@ -201,13 +234,21 @@ class PaymentService:
             if order is None:
                 if bot is not None:
                     await self._configure_return_url(bot)
-                order = await self._create_new_order(user_id, protocol_code)
+                order = await self._create_new_order(
+                    user_id,
+                    protocol_code,
+                    bot,
+                )
 
             order = await self._continue_order(order, bot)
             if order is None:
                 if bot is not None:
                     await self._configure_return_url(bot)
-                order = await self._create_new_order(user_id, protocol_code)
+                order = await self._create_new_order(
+                    user_id,
+                    protocol_code,
+                    bot,
+                )
                 order = await self._continue_order(order, bot)
             if order is None:
                 raise PaymentNeedsReview(
@@ -419,6 +460,139 @@ class PaymentService:
             and cls._identity_matches(payment, order)
         )
 
+    async def _bundle_delivery_snapshot(
+        self,
+        order: dict,
+    ) -> Optional[list[dict]]:
+        if order["protocol_code"] != "all":
+            return None
+        stored_delivery = order.get("delivery_materials")
+        if stored_delivery:
+            return stored_delivery
+
+        identity_cache = {}
+        materials_by_protocol = {}
+        for code in INDIVIDUAL_PROTOCOL_CODES:
+            materials = await resolve_material_file_identities(
+                self._active_bot,
+                order["materials"].get(code, []),
+                identity_cache,
+            )
+            materials_by_protocol[code] = materials
+            if self._active_bot is not None:
+                try:
+                    await persist_material_file_identities(code, materials)
+                except Exception:
+                    logging.exception(
+                        "Could not persist file identities for protocol %s",
+                        code,
+                    )
+
+        delivery_materials = deduplicate_bundle_items(
+            [
+                {"protocol_code": code, "material": material}
+                for code in INDIVIDUAL_PROTOCOL_CODES
+                for material in materials_by_protocol[code]
+            ]
+        )
+        try:
+            await payment_storage.update_order_materials_snapshot(
+                order["order_id"],
+                materials_by_protocol,
+                delivery_materials,
+            )
+        except Exception:
+            logging.exception(
+                "Could not persist the deduplicated delivery snapshot for "
+                "order %s",
+                order["order_id"],
+            )
+        order["materials"] = materials_by_protocol
+        order["delivery_materials"] = delivery_materials
+        return delivery_materials
+
+    async def _persist_bundle_material_identities(
+        self,
+        user_id: int,
+        items: list[dict],
+    ) -> None:
+        if self._active_bot is None:
+            return
+
+        materials_by_code = {
+            code: [] for code in INDIVIDUAL_PROTOCOL_CODES
+        }
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            code = item.get("protocol_code")
+            material = item.get("material")
+            if code in materials_by_code and isinstance(material, dict):
+                materials_by_code[code].append(material)
+
+        try:
+            purchases = await payment_storage.get_protocol_purchase_materials(
+                user_id,
+                INDIVIDUAL_PROTOCOL_CODES,
+            )
+        except Exception:
+            logging.exception(
+                "Could not load purchases to persist bundle file identities"
+            )
+            purchases = {}
+
+        for code in INDIVIDUAL_PROTOCOL_CODES:
+            identities_by_file_id = {
+                material.get("file_id"): material
+                for material in materials_by_code[code]
+                if isinstance(material.get("file_id"), str)
+                and material.get("file_id")
+                and (
+                    material.get("file_unique_id")
+                    or material.get("file_sha256")
+                )
+            }
+            purchased_materials = purchases.get(code)
+            if purchased_materials is not None:
+                updated = []
+                changed = False
+                for stored in purchased_materials:
+                    material = dict(stored)
+                    identity = identities_by_file_id.get(
+                        material.get("file_id")
+                    )
+                    if identity is not None:
+                        for key in ("file_unique_id", "file_sha256"):
+                            if not material.get(key) and identity.get(key):
+                                material[key] = identity[key]
+                                changed = True
+                    updated.append(material)
+                if changed:
+                    try:
+                        await payment_storage.update_protocol_purchase_materials(
+                            user_id,
+                            code,
+                            updated,
+                        )
+                    except Exception:
+                        logging.exception(
+                            "Could not persist purchased file identities "
+                            "for protocol %s",
+                            code,
+                        )
+
+            if materials_by_code[code]:
+                try:
+                    await persist_material_file_identities(
+                        code,
+                        materials_by_code[code],
+                    )
+                except Exception:
+                    logging.exception(
+                        "Could not persist file identities for protocol %s",
+                        code,
+                    )
+
     async def _check_order_once(self, order: dict) -> str:
         payment_id = order.get("payment_id")
         if not payment_id:
@@ -463,9 +637,11 @@ class PaymentService:
                     "Succeeded payment was not paid or did not match order",
                 )
                 return "review"
+            delivery_materials = await self._bundle_delivery_snapshot(order)
             delivery = await payment_storage.mark_order_paid(
                 order["order_id"],
                 payment_id,
+                delivery_materials_snapshot=delivery_materials,
             )
             if delivery is not None:
                 self._start_delivery(delivery)
@@ -562,6 +738,44 @@ class PaymentService:
         bot: Bot,
     ) -> Optional[dict]:
         self._active_bot = bot
+        if protocol_code == "all":
+            try:
+                purchases = (
+                    await payment_storage.get_protocol_purchase_materials(
+                        user_id,
+                        INDIVIDUAL_PROTOCOL_CODES,
+                    )
+                )
+                identity_cache = {}
+                resolved_items = []
+                for code in INDIVIDUAL_PROTOCOL_CODES:
+                    materials = await resolve_material_file_identities(
+                        bot,
+                        purchases.get(code, []),
+                        identity_cache,
+                    )
+                    if code in purchases:
+                        await payment_storage.update_protocol_purchase_materials(
+                            user_id,
+                            code,
+                            materials,
+                        )
+                    resolved_items.extend(
+                        {
+                            "protocol_code": code,
+                            "material": material,
+                        }
+                        for material in materials
+                    )
+                await self._persist_bundle_material_identities(
+                    user_id,
+                    resolved_items,
+                )
+            except Exception:
+                logging.exception(
+                    "Could not resolve legacy bundle materials before "
+                    "redelivery; unidentified files will be retained"
+                )
         delivery = await payment_storage.create_redelivery(
             user_id,
             protocol_code,
@@ -605,6 +819,28 @@ class PaymentService:
                     delivery["notice_sent"] = True
 
                 materials = delivery["materials"]
+                if delivery["protocol_code"] == "all":
+                    resolved_materials = (
+                        await resolve_material_file_identities(
+                            self._active_bot,
+                            materials,
+                        )
+                    )
+                    await self._persist_bundle_material_identities(
+                        delivery["user_id"],
+                        resolved_materials,
+                    )
+                    materials = deduplicate_pending_bundle_items(
+                        resolved_materials,
+                        delivery["next_item"],
+                    )
+                    if materials != delivery["materials"]:
+                        await payment_storage.update_delivery_materials(
+                            delivery_id,
+                            materials,
+                        )
+                        delivery["materials"] = materials
+
                 while delivery["next_item"] < len(materials):
                     index = delivery["next_item"]
                     item = materials[index]

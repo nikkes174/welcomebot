@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from service.payment import (
     PaymentService,
     delivery_success_text,
 )
+from service.protocol_materials import deduplicate_bundle_items
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     PROTOCOL_NAMES,
@@ -201,6 +203,263 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
                 "arms",
             ],
         )
+
+    async def test_individual_purchase_keeps_its_shared_food_pdf(self):
+        await replace_protocol_materials(
+            "back",
+            [
+                {
+                    "type": "document",
+                    "file_id": "back-training-pdf",
+                    "file_unique_id": "back-training",
+                    "caption": "",
+                    "caption_entities": [],
+                },
+                {
+                    "type": "document",
+                    "file_id": "back-food-pdf",
+                    "file_unique_id": "shared-food",
+                    "caption": "",
+                    "caption_entities": [],
+                },
+            ],
+        )
+        order = await self.service.create_payment(201, "back")
+        bot = fake_bot()
+
+        await self._pay_order(order, bot=bot)
+        await self._wait_for_jobs()
+
+        self.assertEqual(
+            [call.kwargs["document"] for call in bot.send_document.await_args_list],
+            ["back-training-pdf", "back-food-pdf"],
+        )
+
+    async def test_bundle_deduplicates_shared_pdf_but_preserves_each_purchase(
+        self,
+    ):
+        bundle_materials = {
+            "back": [
+                ("back-training-pdf", "back-training"),
+                ("back-food-pdf", "shared-food"),
+            ],
+            "shoulders": [
+                ("delts-training-pdf", "delts-training"),
+                ("delts-food-pdf", "shared-food"),
+            ],
+            "arms": [
+                ("arms-training-pdf", "arms-training"),
+                ("arms-food-pdf", "shared-food"),
+            ],
+        }
+        for code, files in bundle_materials.items():
+            await replace_protocol_materials(
+                code,
+                [
+                    {
+                        "type": "document",
+                        "file_id": file_id,
+                        "file_unique_id": unique_id,
+                        "caption": "",
+                        "caption_entities": [],
+                    }
+                    for file_id, unique_id in files
+                ],
+            )
+
+        order = await self.service.create_payment(202, "all")
+        expected_files = [
+            "back-training-pdf",
+            "back-food-pdf",
+            "delts-training-pdf",
+            "arms-training-pdf",
+        ]
+        self.assertEqual(
+            [
+                item["material"]["file_id"]
+                for item in order["delivery_materials"]
+            ],
+            expected_files,
+        )
+
+        bot = fake_bot()
+        await self._pay_order(order, bot=bot)
+        await self._wait_for_jobs()
+        paid_order = await payment_storage.get_order(order["order_id"])
+        delivery = await payment_storage.get_delivery(
+            paid_order["initial_delivery_id"]
+        )
+        self.assertEqual(
+            [item["material"]["file_id"] for item in delivery["materials"]],
+            expected_files,
+        )
+        self.assertEqual(
+            [call.kwargs["document"] for call in bot.send_document.await_args_list],
+            expected_files,
+        )
+
+        purchases = await payment_storage.get_protocol_purchase_materials(
+            202,
+            INDIVIDUAL_PROTOCOL_CODES,
+        )
+        self.assertEqual(
+            {code: len(purchases[code]) for code in INDIVIDUAL_PROTOCOL_CODES},
+            {"back": 2, "shoulders": 2, "arms": 2},
+        )
+
+        redelivery = await self.service.request_redelivery(202, "all", bot)
+        await self._wait_for_jobs()
+        self.assertEqual(
+            [
+                item["material"]["file_id"]
+                for item in redelivery["materials"]
+            ],
+            expected_files,
+        )
+        self.assertEqual(
+            [
+                call.kwargs["document"]
+                for call in bot.send_document.await_args_list[-4:]
+            ],
+            expected_files,
+        )
+
+    async def test_same_filename_does_not_make_different_files_duplicates(self):
+        items = [
+            {
+                "protocol_code": "back",
+                "material": {
+                    "type": "document",
+                    "file_id": "first-id",
+                    "file_unique_id": "first-unique",
+                    "file_name": "recommendations.pdf",
+                },
+            },
+            {
+                "protocol_code": "shoulders",
+                "material": {
+                    "type": "document",
+                    "file_id": "second-id",
+                    "file_unique_id": "second-unique",
+                    "file_name": "recommendations.pdf",
+                },
+            },
+        ]
+
+        self.assertEqual(deduplicate_bundle_items(items), items)
+
+    async def test_legacy_files_are_hashed_once_and_persisted(self):
+        contents = {
+            "legacy-back-training": b"back-training",
+            "legacy-back-food": b"same-food-file",
+            "legacy-delts-training": b"delts-training",
+            "legacy-delts-food": b"same-food-file",
+            "legacy-arms-training": b"arms-training",
+            "legacy-arms-food": b"same-food-file",
+        }
+        for code, file_ids in {
+            "back": ("legacy-back-training", "legacy-back-food"),
+            "shoulders": ("legacy-delts-training", "legacy-delts-food"),
+            "arms": ("legacy-arms-training", "legacy-arms-food"),
+        }.items():
+            await replace_protocol_materials(
+                code,
+                [
+                    {
+                        "type": "document",
+                        "file_id": file_id,
+                        "caption": "",
+                        "caption_entities": [],
+                    }
+                    for file_id in file_ids
+                ],
+            )
+
+        bot = fake_bot()
+        bot.get_file = AsyncMock(
+            side_effect=lambda file_id: SimpleNamespace(
+                file_path=file_id
+            )
+        )
+
+        async def download_file(file_path, destination=None, **kwargs):
+            destination.write(contents[file_path])
+            return destination
+
+        bot.download_file = AsyncMock(side_effect=download_file)
+
+        _, snapshot, delivery_materials = await self.service._material_snapshot(
+            "all",
+            bot,
+        )
+        self.assertEqual(len(delivery_materials), 4)
+        self.assertEqual(
+            bot.download_file.await_count,
+            6,
+        )
+        self.assertEqual(bot.get_file.await_count, 6)
+        self.assertEqual(
+            sum(
+                bool(material.get("file_sha256"))
+                for materials in snapshot.values()
+                for material in materials
+            ),
+            6,
+        )
+        for code in INDIVIDUAL_PROTOCOL_CODES:
+            stored = await get_protocol_materials(code)
+            self.assertTrue(all(item.get("file_sha256") for item in stored))
+
+        await self.service._material_snapshot("all", bot)
+        self.assertEqual(bot.download_file.await_count, 6)
+        self.assertEqual(bot.get_file.await_count, 6)
+
+    async def test_payment_storage_migration_is_idempotent_for_old_database(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = os.path.join(temp_dir, "legacy-payments.sqlite3")
+            connection = sqlite3.connect(db_path)
+            try:
+                connection.execute(
+                    """
+                    CREATE TABLE payment_orders (
+                        order_id TEXT PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        protocol_code TEXT NOT NULL,
+                        amount_rub INTEGER NOT NULL,
+                        currency TEXT NOT NULL DEFAULT 'RUB',
+                        payment_id TEXT UNIQUE,
+                        idempotency_key TEXT NOT NULL UNIQUE,
+                        confirmation_url TEXT,
+                        status TEXT NOT NULL,
+                        materials_json TEXT NOT NULL,
+                        request_payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        paid_at TEXT,
+                        delivery_status TEXT NOT NULL DEFAULT 'not_started',
+                        initial_delivery_id TEXT,
+                        review_reason TEXT
+                    )
+                    """
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            with patch.dict(os.environ, {"PROTOCOL_DB_PATH": db_path}):
+                await payment_storage.initialize_payment_storage()
+                await payment_storage.initialize_payment_storage()
+
+            connection = sqlite3.connect(db_path)
+            try:
+                columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(payment_orders)"
+                    )
+                }
+            finally:
+                connection.close()
+            self.assertIn("delivery_materials_json", columns)
 
     async def test_canceled_payment_never_grants_access_and_can_be_retried(self):
         first_order = await self.service.create_payment(300, "back")
@@ -503,6 +762,96 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         final_order = await payment_storage.get_order(order["order_id"])
         self.assertEqual(final_order["delivery_status"], "completed")
         self.assertEqual(await payment_storage.get_pending_deliveries(), [])
+
+    async def test_bundle_recovery_preserves_started_progress_and_order(self):
+        files_by_code = {
+            "back": (
+                ("legacy-back-training", "back-training"),
+                ("legacy-back-food", "shared-food"),
+            ),
+            "shoulders": (
+                ("legacy-delts-training", "delts-training"),
+                ("legacy-delts-food", "shared-food"),
+            ),
+            "arms": (
+                ("legacy-arms-training", "arms-training"),
+                ("legacy-arms-food", "shared-food"),
+            ),
+        }
+        for code, files in files_by_code.items():
+            await replace_protocol_materials(
+                code,
+                [
+                    {
+                        "type": "document",
+                        "file_id": file_id,
+                        "caption": "",
+                        "caption_entities": [],
+                    }
+                    for file_id, _ in files
+                ],
+            )
+
+        order = await self.service.create_payment(910, "all")
+        delivery = await payment_storage.mark_order_paid(
+            order["order_id"],
+            order["payment_id"],
+        )
+        self.assertEqual(len(delivery["materials"]), 6)
+
+        # Four items, including the duplicate nutrition PDF, were already
+        # delivered before the process restarted.
+        await payment_storage.advance_delivery(delivery["delivery_id"], 4)
+        bot = fake_bot()
+        unique_ids = {
+            file_id: unique_id
+            for files in files_by_code.values()
+            for file_id, unique_id in files
+        }
+        bot.get_file = AsyncMock(
+            side_effect=lambda file_id: SimpleNamespace(
+                file_unique_id=unique_ids[file_id]
+            )
+        )
+        restarted_service = PaymentService(
+            self.provider,
+            payment_check_interval=3600,
+            recovery_interval=3600,
+            retry_delay=0,
+            sleep=AsyncMock(),
+        )
+        try:
+            await restarted_service.recover_pending_payments(bot)
+            await self._wait_for_service_tasks(restarted_service)
+
+            self.assertEqual(
+                [
+                    call.kwargs["document"]
+                    for call in bot.send_document.await_args_list
+                ],
+                ["legacy-arms-training"],
+            )
+            recovered = await payment_storage.get_delivery(
+                delivery["delivery_id"]
+            )
+            self.assertEqual(recovered["next_item"], 5)
+            self.assertEqual(
+                [
+                    item["material"]["file_id"]
+                    for item in recovered["materials"]
+                ],
+                [
+                    "legacy-back-training",
+                    "legacy-back-food",
+                    "legacy-delts-training",
+                    "legacy-delts-food",
+                    "legacy-arms-training",
+                ],
+            )
+            for code in INDIVIDUAL_PROTOCOL_CODES:
+                self.assertTrue(await restarted_service.has_access(910, code))
+        finally:
+            await restarted_service.stop()
 
     async def test_unconfigured_protocol_cannot_create_payment(self):
         with (
