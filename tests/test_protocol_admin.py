@@ -299,9 +299,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             "Добро пожаловать в <b>SHURA.FITS</b> 🔥\n\n"
             "Здесь ты можешь приобрести авторские тренировочные протоколы "
             "для развития:\n\n"
-            "<b>• СПИНЫ (BACK)</b>\n"
-            "<b>• ПЛЕЧ (DELTS)</b>\n"
-            "<b>• РУК (ARMS)</b>\n\n"
+            "<b>BACK PROTOCOL ✌🏻</b>\n"
+            "<b>DELTS PROTOCOL 🌰</b>\n"
+            "<b>ARMS PROTOCOL "
+            '<tg-emoji emoji-id="5204160122502263825">💪</tg-emoji></b>\n\n'
             "Это полноценные системы тренировок с продуманной методикой, "
             "биомеханикой, техникой упражнений и прогрессией нагрузок.\n\n"
             "А ещё я подготовил для тебя подарок 🎁 — бесплатный гайд лично "
@@ -1129,11 +1130,9 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                     description = message.answer.await_args_list[0].args[0]
                     self.assertIn(expected_titles[code], description)
                     self.assertIn("1 590 ₽" if code != "all" else "3 490 ₽", description)
-                    self.assertIn("публичной оферты", description)
-                    self.assertIn(
-                        f'href="{OFFER_URL}"',
-                        description,
-                    )
+                    self.assertNotIn("публичной оферты", description)
+                    self.assertNotIn("href=", description)
+                    self.assertNotIn("политикой конфиденциальности", description)
                     self.assertEqual(
                         message.answer.await_args_list[0].kwargs["parse_mode"],
                         "HTML",
@@ -1269,12 +1268,39 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             "5242609103527746759",
         )
         self.assertIn(
-            'Нажимая кнопку «Перейти к оплате»,',
+            'Нажимая кнопку „Перейти к оплате“,',
             message.answer.await_args.args[0],
         )
         self.assertIn(
-            f'href="{OFFER_URL}"',
+            f'условия <a href="{OFFER_URL}">публичной оферты</a> и '
+            "подтверждаете, что ознакомились с ",
             message.answer.await_args.args[0],
+        )
+        self.assertIn(
+            f'<a href="{PERSONAL_DATA_CONSENT_URL}">'
+            "уведомлением об обработке персональных данных в Telegram</a>",
+            message.answer.await_args.args[0],
+        )
+        self.assertIn(
+            f'<a href="{PRIVACY_POLICY_URL}">'
+            "политикой конфиденциальности и обработки персональных данных</a>.",
+            message.answer.await_args.args[0],
+        )
+        self.assertEqual(
+            message.answer.await_args.args[0].count("<a href="),
+            3,
+        )
+        self.assertEqual(
+            OFFER_URL,
+            "https://drive.google.com/file/d/1x740YqTX6gKDwiHlhqYLrufgGhWU6bd9/view",
+        )
+        self.assertEqual(
+            PERSONAL_DATA_CONSENT_URL,
+            "https://drive.google.com/file/d/1do5ZEkyLuNjqYUpxb8eiRmvkCMwg_Jp0/view",
+        )
+        self.assertEqual(
+            PRIVACY_POLICY_URL,
+            "https://drive.google.com/file/d/1ZJHpquajfShJxjrWX3dq4F1Uds5z8HhT/view",
         )
         self.assertEqual(
             message.answer.await_args.kwargs["parse_mode"],
@@ -1287,9 +1313,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(await get_marketing_consent_status(1001))
 
-    async def test_purchase_agreement_is_shown_only_when_purchase_is_available(
-        self,
-    ):
+    async def test_product_cards_do_not_include_legal_agreements(self):
         await set_protocol_price("back", 1290)
         await replace_protocol_materials(
             "back",
@@ -1306,18 +1330,17 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 fake_callback("protocol_back", message=available_message)
             )
         available_text = available_message.answer.await_args_list[0].args[0]
-        self.assertIn("Нажимая кнопку «Оплатить»", available_text)
-        self.assertIn(
-            f'href="{OFFER_URL}"',
-            available_text,
-        )
-        self.assertIn(
-            f'href="{PERSONAL_DATA_CONSENT_URL}"',
-            available_text,
-        )
-        self.assertIn(
-            f'href="{PRIVACY_POLICY_URL}"',
-            available_text,
+        self.assertNotIn("Нажимая кнопку", available_text)
+        self.assertNotIn("href=", available_text)
+        self.assertEqual(
+            [
+                button.text
+                for row in available_message.answer.await_args.kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ],
+            ["Оплатить", "◀️ Назад"],
         )
 
         owned_message = fake_message()
@@ -1332,6 +1355,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         owned_text = owned_message.answer.await_args.args[0]
         self.assertIn("Ты уже приобрёл этот интенсив", owned_text)
         self.assertNotIn("публичной оферты", owned_text)
+        self.assertNotIn("href=", owned_text)
 
         unavailable_message = fake_message()
         await select_protocol(
@@ -1339,6 +1363,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn(
             "публичной оферты",
+            unavailable_message.answer.await_args.args[0],
+        )
+        self.assertNotIn(
+            "href=",
             unavailable_message.answer.await_args.args[0],
         )
 
@@ -1423,16 +1451,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(FOOD_EMOJI, card_text)
             self.assertIn(LOCK_EMOJI, card_text)
             self.assertIn(MONEY_EMOJI, card_text)
-            self.assertEqual(card_text.count("<a href="), 3)
-            self.assertIn(f'href="{OFFER_URL}"', card_text)
-            self.assertIn(
-                f'href="{PERSONAL_DATA_CONSENT_URL}"',
-                card_text,
-            )
-            self.assertIn(
-                f'href="{PRIVACY_POLICY_URL}"',
-                card_text,
-            )
+            self.assertEqual(card_text.count("<a href="), 0)
+            self.assertNotIn("публичной оферты", card_text)
+            self.assertNotIn("уведомлением об обработке", card_text)
+            self.assertNotIn("политикой конфиденциальности", card_text)
             card_buttons = [
                 button
                 for row in message.answer.await_args.kwargs[

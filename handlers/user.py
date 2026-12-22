@@ -59,21 +59,17 @@ from service.subscription import is_subscribed
 router = Router()
 
 
-def _purchase_agreement_text(button_label: str) -> str:
+def _purchase_agreement_text() -> str:
     return (
-        f'Нажимая кнопку «{escape(button_label, quote=True)}», вы принимаете условия '
-        f'<a href="{escape(OFFER_URL, quote=True)}">публичной оферты</a>, '
-        'даёте '
-        f'<a href="{escape(PERSONAL_DATA_CONSENT_URL, quote=True)}">'
-        'согласие на обработку персональных данных</a> '
+        'Нажимая кнопку „Перейти к оплате“, вы принимаете условия '
+        f'<a href="{escape(OFFER_URL, quote=True)}">публичной оферты</a> '
         'и подтверждаете, что ознакомились с '
+        f'<a href="{escape(PERSONAL_DATA_CONSENT_URL, quote=True)}">'
+        'уведомлением об обработке персональных данных в Telegram</a> '
+        'и '
         f'<a href="{escape(PRIVACY_POLICY_URL, quote=True)}">'
-        'политикой обработки персональных данных</a>.'
+        'политикой конфиденциальности и обработки персональных данных</a>.'
     )
-
-
-def purchase_agreement_text() -> str:
-    return _purchase_agreement_text("Оплатить")
 
 
 def _product_description(
@@ -157,9 +153,10 @@ async def start(message: types.Message):
         "Добро пожаловать в <b>SHURA.FITS</b> 🔥\n\n"
         "Здесь ты можешь приобрести авторские тренировочные протоколы "
         "для развития:\n\n"
-        "<b>• СПИНЫ (BACK)</b>\n"
-        "<b>• ПЛЕЧ (DELTS)</b>\n"
-        "<b>• РУК (ARMS)</b>\n\n"
+        "<b>BACK PROTOCOL ✌🏻</b>\n"
+        "<b>DELTS PROTOCOL 🌰</b>\n"
+        '<b>ARMS PROTOCOL <tg-emoji emoji-id="5204160122502263825">'
+        "💪</tg-emoji></b>\n\n"
         "Это полноценные системы тренировок с продуманной методикой, "
         "биомеханикой, техникой упражнений и прогрессией нагрузок.\n\n"
         "А ещё я подготовил для тебя подарок 🎁 — бесплатный гайд лично "
@@ -270,9 +267,6 @@ async def select_protocol(callback: types.CallbackQuery):
                 callback.from_user.id,
             )
             reminder_consent = False
-    if can_pay:
-        description += "\n\n" + purchase_agreement_text()
-
     if can_pay and PURCHASE_REMINDER_ENABLED and reminder_consent is True:
         try:
             await schedule_purchase_reminder(
@@ -532,7 +526,7 @@ async def start_protocol_payment(callback: types.CallbackQuery):
     await callback.message.answer(
         f"Интенсив: {PROTOCOL_NAMES[protocol_code]}\n"
         f"Стоимость заказа: {format_protocol_price(order['amount_rub'])}\n\n"
-        f"{_purchase_agreement_text('Перейти к оплате')}\n\n"
+        f"{_purchase_agreement_text()}\n\n"
         "Нажми кнопку ниже, чтобы перейти к оплате. Материалы будут выданы "
         "после серверного подтверждения платежа.",
         parse_mode="HTML",

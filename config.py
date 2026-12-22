@@ -36,11 +36,11 @@ GROUP_LINK = "https://t.me/test_fit_chat"
 CHECK_GROUP = "@test_fit_chat"
 
 # Публичная оферта
-OFFER_URL = "https://drive.google.com/file/d/1irQdEarHiiawfihKLrKiUYQ5F3oBGLM0/view"
+OFFER_URL = "https://drive.google.com/file/d/1x740YqTX6gKDwiHlhqYLrufgGhWU6bd9/view"
 # Согласие на обработку персональных данных
-PERSONAL_DATA_CONSENT_URL = "https://drive.google.com/file/d/19mj5_JjmIOpHbg1jXzdD7g31HSYMEDz4/view"
+PERSONAL_DATA_CONSENT_URL = "https://drive.google.com/file/d/1do5ZEkyLuNjqYUpxb8eiRmvkCMwg_Jp0/view"
 # Политика обработки персональных данных
-PRIVACY_POLICY_URL = "https://drive.google.com/file/d/19mj5_JjmIOpHbg1jXzdD7g31HSYMEDz4/view"
+PRIVACY_POLICY_URL = "https://drive.google.com/file/d/1ZJHpquajfShJxjrWX3dq4F1Uds5z8HhT/view"
 
 PURCHASE_REMINDER_ENABLED = True
 PURCHASE_REMINDER_DELAY_MINUTES = 10
