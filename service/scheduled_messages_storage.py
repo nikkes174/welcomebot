@@ -204,12 +204,6 @@ async def set_marketing_consent(user_id: int, allowed: bool) -> None:
                 """,
                 (user_id, int(bool(allowed)), now, now),
             )
-            if not allowed:
-                _cancel_active_in_transaction(
-                    connection,
-                    user_id,
-                    "Marketing reminders disabled by user",
-                )
             connection.commit()
         except Exception:
             connection.rollback()
@@ -250,19 +244,6 @@ async def schedule_purchase_reminder(
                     connection,
                     user_id,
                     "Product was already purchased",
-                )
-                connection.commit()
-                return None
-
-            consent = connection.execute(
-                "SELECT allowed FROM marketing_consents WHERE user_id = ?",
-                (user_id,),
-            ).fetchone()
-            if consent is None or not bool(consent["allowed"]):
-                _cancel_active_in_transaction(
-                    connection,
-                    user_id,
-                    "Marketing reminders require explicit consent",
                 )
                 connection.commit()
                 return None

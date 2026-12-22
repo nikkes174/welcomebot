@@ -29,7 +29,6 @@ from service.scheduled_messages_storage import (
     claim_scheduled_message,
     defer_scheduled_message,
     get_due_scheduled_messages,
-    get_marketing_consent,
     get_scheduled_message,
     initialize_scheduled_messages_storage,
     mark_scheduled_message_failed,
@@ -125,12 +124,6 @@ class ScheduledMessageProcessor:
                 ):
                     await release_canceled_scheduled_message_claim(message_id)
                     continue
-                if not await get_marketing_consent(job["user_id"]):
-                    await mark_scheduled_message_skipped(
-                        message_id,
-                        "Marketing consent is not granted",
-                    )
-                    continue
                 if await payment_service.has_access(
                     job["user_id"],
                     job["protocol_code"],
@@ -173,7 +166,7 @@ class ScheduledMessageProcessor:
                     )
                     continue
                 # A Telegram error can have an unknown delivery outcome. Never
-                # retry it automatically: duplicate advertising messages are
+                # retry it automatically: duplicate service reminders are
                 # worse than a failed reminder.
                 await mark_scheduled_message_failed(
                     message_id,
@@ -214,13 +207,6 @@ class ScheduledMessageProcessor:
             await mark_scheduled_message_failed(
                 message_id,
                 f"Unknown message type: {job['message_type']}",
-            )
-            return None
-
-        if not await get_marketing_consent(user_id):
-            await mark_scheduled_message_skipped(
-                message_id,
-                "Marketing consent is not granted",
             )
             return None
 

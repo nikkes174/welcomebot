@@ -145,44 +145,6 @@ def protocol_detail_keyboard(
     return kb.as_markup()
 
 
-def purchase_reminder_consent_keyboard(
-    protocol_code: Optional[str] = None,
-):
-    kb = InlineKeyboardBuilder()
-    kb.add(
-        InlineKeyboardButton(
-            text="Разрешить напоминания",
-            callback_data=(
-                f"marketing_consent:allow:{protocol_code}"
-                if protocol_code
-                else "purchase_reminder:enable"
-            ),
-        )
-    )
-    kb.add(
-        InlineKeyboardButton(
-            text="Нет, спасибо",
-            callback_data="purchase_reminder:decline",
-        )
-    )
-    kb.adjust(1)
-    return kb.as_markup()
-
-
-def purchase_reminder_settings_keyboard(allowed: bool):
-    if not allowed:
-        return purchase_reminder_consent_keyboard()
-
-    kb = InlineKeyboardBuilder()
-    kb.add(
-        InlineKeyboardButton(
-            text="Не присылать напоминания",
-            callback_data="purchase_reminder:opt_out",
-        )
-    )
-    return kb.as_markup()
-
-
 def purchase_reminder_keyboard(protocol_code: str):
     kb = InlineKeyboardBuilder()
     kb.add(
@@ -193,20 +155,6 @@ def purchase_reminder_keyboard(protocol_code: str):
             icon_custom_emoji_id="5242722640988219255",
         )
     )
-    kb.add(
-        InlineKeyboardButton(
-            text="Связаться лично",
-            url=CONTACT_URL,
-            icon_custom_emoji_id="5244940072473599757",
-        )
-    )
-    kb.add(
-        InlineKeyboardButton(
-            text="Не присылать напоминания",
-            callback_data="purchase_reminder:opt_out",
-        )
-    )
-    kb.adjust(1)
     return kb.as_markup()
 
 

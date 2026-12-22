@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, call, patch
+from unittest.mock import AsyncMock, call, patch
 
 from aiogram.types import MessageEntity
 
@@ -15,6 +15,7 @@ from config import (
     PERSONAL_DATA_CONSENT_URL,
     PRIVACY_POLICY_URL,
 )
+import bot as application_bot
 import service.group_access as group_access
 import handlers.admin as admin_handlers
 import handlers.user as user_handlers
@@ -37,7 +38,6 @@ from keyboards import (
 )
 from service.scheduled_messages_storage import (
     get_marketing_consent_status,
-    set_marketing_consent,
 )
 from service.free_guide import GuideDeliveryResult
 from service.protocol_materials import extract_material
@@ -318,6 +318,23 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             message.answer.await_args.kwargs["reply_markup"],
             start_keyboard(),
+        )
+
+    async def test_reminders_command_is_not_in_the_bot_menu(self):
+        bot = SimpleNamespace(
+            get_chat=AsyncMock(
+                return_value=SimpleNamespace(title="Channel", id=-1001)
+            ),
+            set_my_commands=AsyncMock(),
+            set_chat_menu_button=AsyncMock(),
+        )
+        with patch("builtins.print"):
+            await application_bot.on_startup(bot, [1001])
+
+        commands = bot.set_my_commands.await_args.args[0]
+        self.assertEqual(
+            [command.command for command in commands],
+            ["start", "admin"],
         )
 
     async def test_channel_button_opens_channel_and_guide_button_is_separate(self):
@@ -1405,11 +1422,6 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
             patch.object(
                 user_handlers,
-                "get_marketing_consent_status",
-                AsyncMock(return_value=None),
-            ),
-            patch.object(
-                user_handlers,
                 "get_configured_group_titles",
                 AsyncMock(
                     return_value={
@@ -1471,7 +1483,11 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 [f"protocol_pay:{code}", "protocol_menu"],
             )
 
-        schedule_reminder.assert_not_awaited()
+        self.assertEqual(schedule_reminder.await_count, len(product_codes))
+        self.assertEqual(
+            [call.args[:2] for call in schedule_reminder.await_args_list],
+            [(1001, code) for code in product_codes],
+        )
         self.assertIsNone(await get_marketing_consent_status(1001))
 
     async def test_group_access_uses_shared_lock_custom_emoji(self):
@@ -1493,120 +1509,51 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(LOCK_EMOJI, card_text)
         self.assertIn("«Back Club»", card_text)
 
-    async def test_reminder_consent_is_not_requested_after_a_decision(self):
+    async def test_protocol_selection_schedules_without_recording_consent(self):
         await set_protocol_price("back", 1290)
         await replace_protocol_materials(
             "back",
             [{"type": "text", "text": "back", "entities": []}],
         )
-        await set_marketing_consent(1001, True)
-        await set_marketing_consent(1002, False)
+        schedule_reminder = AsyncMock()
+        message = fake_message()
+        with (
+            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
+            patch.object(
+                user_handlers,
+                "schedule_purchase_reminder",
+                schedule_reminder,
+            ),
+        ):
+            await select_protocol(
+                fake_callback("protocol_back", message=message)
+            )
 
-        with patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True):
-            for user_id in (1001, 1002):
-                message = fake_message(user_id=user_id)
-                await select_protocol(
-                    fake_callback(
-                        "protocol_back",
-                        user_id=user_id,
-                        message=message,
-                    )
-                )
-                self.assertEqual(message.answer.await_count, 1)
+        schedule_reminder.assert_awaited_once()
+        self.assertEqual(schedule_reminder.await_args.args[:2], (1001, "back"))
+        self.assertIsNone(await get_marketing_consent_status(1001))
 
-    async def test_disabled_reminders_do_not_show_consent_prompt(self):
+    async def test_disabled_reminders_do_not_schedule(self):
         await set_protocol_price("back", 1290)
         await replace_protocol_materials(
             "back",
             [{"type": "text", "text": "back", "entities": []}],
         )
         message = fake_message()
-        with patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", False):
+        schedule_reminder = AsyncMock()
+        with (
+            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", False),
+            patch.object(
+                user_handlers,
+                "schedule_purchase_reminder",
+                schedule_reminder,
+            ),
+        ):
             await select_protocol(
                 fake_callback("protocol_back", message=message)
             )
         self.assertEqual(message.answer.await_count, 1)
-
-    async def test_reminder_consent_actions_persist_allow_and_decline(self):
-        allow_message = fake_message()
-        allow_callback = fake_callback(
-            "marketing_consent:allow:back",
-            message=allow_message,
-        )
-        with patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True):
-            await user_handlers.allow_marketing_reminders(allow_callback)
-        self.assertTrue(await get_marketing_consent_status(1001))
-        allow_message.edit_reply_markup.assert_awaited_once_with(
-            reply_markup=None
-        )
-
-        decline_message = fake_message(user_id=1002)
-        decline_callback = fake_callback(
-            "purchase_reminder:decline",
-            user_id=1002,
-            message=decline_message,
-        )
-        await user_handlers.opt_out_purchase_reminders(decline_callback)
-        self.assertFalse(await get_marketing_consent_status(1002))
-        decline_callback.answer.assert_awaited_once_with(
-            "Хорошо, не буду присылать напоминания."
-        )
-
-    async def test_reminders_are_managed_only_by_explicit_command(self):
-        message = fake_message(text="/reminders")
-        with (
-            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
-            patch.object(
-                user_handlers,
-                "get_marketing_consent_status",
-                AsyncMock(return_value=None),
-            ),
-        ):
-            await user_handlers.purchase_reminder_settings(message)
-        message.answer.assert_awaited_once_with(
-            "Хочешь получать напоминания о незавершённых покупках "
-            "и предложениях?",
-            reply_markup=ANY,
-        )
-        consent_markup = message.answer.await_args.kwargs["reply_markup"]
-        self.assertEqual(
-            [
-                button.text
-                for row in consent_markup.inline_keyboard
-                for button in row
-            ],
-            ["Разрешить напоминания", "Нет, спасибо"],
-        )
-
-        enable_message = fake_message()
-        enable_callback = fake_callback(
-            "purchase_reminder:enable",
-            message=enable_message,
-        )
-        with patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True):
-            await user_handlers.enable_purchase_reminders(enable_callback)
-        self.assertTrue(await get_marketing_consent_status(1001))
-
-        enabled_message = fake_message(text="/reminders")
-        with (
-            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
-            patch.object(
-                user_handlers,
-                "get_marketing_consent_status",
-                AsyncMock(return_value=True),
-            ),
-        ):
-            await user_handlers.purchase_reminder_settings(enabled_message)
-        self.assertEqual(
-            [
-                button.callback_data
-                for row in enabled_message.answer.await_args.kwargs[
-                    "reply_markup"
-                ].inline_keyboard
-                for button in row
-            ],
-            ["purchase_reminder:opt_out"],
-        )
+        schedule_reminder.assert_not_awaited()
 
     async def test_protocol_without_price_or_materials_has_no_pay_button(self):
         message = fake_message()

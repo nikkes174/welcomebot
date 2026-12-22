@@ -157,10 +157,9 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             1,
         )
 
-    async def test_opted_in_reminder_sends_after_ten_minutes_without_url_config(
+    async def test_reminder_sends_after_ten_minutes_without_consent_or_url_config(
         self,
     ):
-        await self._allow()
         job = await schedule_purchase_reminder(
             1001,
             "back",
@@ -264,30 +263,37 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(new_job)
 
-    async def test_opt_out_is_persisted_and_cancels_pending_jobs(self):
-        await self._allow()
+    async def test_stored_marketing_consent_is_preserved_but_does_not_control_reminders(
+        self,
+    ):
+        await set_marketing_consent(1001, False)
         job = await schedule_purchase_reminder(
             1001,
             "back",
             now=self.base,
             scheduled_at=self.base,
         )
-        await set_marketing_consent(1001, False)
+        self.assertIsNotNone(job)
         self.assertFalse(await get_marketing_consent_status(1001))
         await initialize_scheduled_messages_storage()
         self.assertFalse(await get_marketing_consent_status(1001))
-        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "canceled")
-        self.assertIsNone(
-            await schedule_purchase_reminder(
-                1001,
-                "arms",
-                now=self.base,
-                scheduled_at=self.base,
-            )
+        self.assertEqual(
+            (await get_scheduled_message(job["id"]))["status"],
+            "pending",
+        )
+        replacement = await schedule_purchase_reminder(
+            1001,
+            "arms",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        self.assertIsNotNone(replacement)
+        self.assertEqual(
+            (await get_scheduled_message(job["id"]))["status"],
+            "canceled",
         )
 
-    async def test_processor_sends_due_reminder_with_vertical_keyboard(self):
-        await self._allow()
+    async def test_processor_sends_service_copy_with_purchase_button_only(self):
         job = await schedule_purchase_reminder(
             1001,
             "back",
@@ -307,11 +313,13 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["parse_mode"], "HTML")
         self.assertEqual(
             [button.text for row in kwargs["reply_markup"].inline_keyboard for button in row],
-            [
-                "Приобрести протокол",
-                "Связаться лично",
-                "Не присылать напоминания",
-            ],
+            ["Приобрести протокол"],
+        )
+        self.assertEqual(
+            bot.send_message.await_args.args[1],
+            "Ты недавно выбрал протокол BACK PROTOCOL, "
+            "но ещё не завершил покупку.\n\n"
+            "Если хочешь продолжить оформление, нажми кнопку ниже.",
         )
         self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
 
@@ -337,15 +345,14 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(bot.send_message.await_count, 1)
 
-    async def test_processor_skips_without_marketing_consent(self):
-        await self._allow()
+    async def test_processor_sends_without_marketing_consent(self):
         job = await schedule_purchase_reminder(
             1001,
             "back",
             now=self.base,
             scheduled_at=self.base,
         )
-        await set_marketing_consent(1001, False)
+        self.assertIsNone(await get_marketing_consent_status(1001))
         bot = SimpleNamespace(send_message=AsyncMock())
         with patch.object(
             scheduled_module.payment_service,
@@ -353,8 +360,8 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             AsyncMock(return_value=False),
         ):
             await ScheduledMessageProcessor(bot).process_due(self.base)
-        bot.send_message.assert_not_awaited()
-        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "canceled")
+        bot.send_message.assert_awaited_once()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
 
     async def test_processor_skips_purchased_or_unavailable_product(self):
         await self._allow()
@@ -373,7 +380,6 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             await ScheduledMessageProcessor(bot).process_due(self.base)
         self.assertEqual((await get_scheduled_message(purchased["id"]))["status"], "skipped")
 
-        await set_marketing_consent(1001, True)
         unavailable = await schedule_purchase_reminder(
             1001,
             "shoulders",
@@ -886,30 +892,32 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    async def test_consent_is_checked_again_before_telegram_send(self):
-        await self._allow()
-        job = await schedule_purchase_reminder(
-            1001,
-            "back",
-            now=self.base,
-            scheduled_at=self.base,
-        )
+    async def test_marketing_consent_is_not_read_when_scheduling_or_sending(self):
+        await set_marketing_consent(1001, False)
         bot = SimpleNamespace(send_message=AsyncMock())
+        consent_check = AsyncMock(return_value=False)
         with (
+            patch.object(
+                scheduled_storage_module,
+                "get_marketing_consent_status",
+                consent_check,
+            ),
             patch.object(
                 scheduled_module.payment_service,
                 "has_access",
                 AsyncMock(return_value=False),
             ),
-            patch.object(
-                scheduled_module,
-                "get_marketing_consent",
-                AsyncMock(side_effect=(True, False)),
-            ),
         ):
+            job = await schedule_purchase_reminder(
+                1001,
+                "back",
+                now=self.base,
+                scheduled_at=self.base,
+            )
             await ScheduledMessageProcessor(bot).process_due(self.base)
-        bot.send_message.assert_not_awaited()
-        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "skipped")
+        consent_check.assert_not_awaited()
+        bot.send_message.assert_awaited_once()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
 
     async def test_disabled_reminders_do_not_send_existing_jobs(self):
         await self._allow()
@@ -934,15 +942,19 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
-    async def test_no_consent_prevents_new_job(self):
-        self.assertIsNone(
-            await schedule_purchase_reminder(
-                1001,
-                "back",
-                now=self.base,
-                scheduled_at=self.base,
-            )
+    async def test_missing_consent_does_not_prevent_new_job(self):
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
         )
+        self.assertIsNone(await get_marketing_consent_status(1001))
+        self.assertIsNotNone(job)
+        self.assertEqual(job["status"], "pending")
+        await initialize_scheduled_messages_storage()
+        restored = await get_scheduled_message(job["id"])
+        self.assertEqual(restored["status"], "pending")
 
     async def test_failed_send_is_not_retried_automatically(self):
         await self._allow()
