@@ -6,6 +6,13 @@ ENV/
 .env.*
 !.env.example
 
+# Secrets and local credentials
+*.key
+*.pem
+*.token
+secrets/
+credentials/
+
 __pycache__/
 *.pyc
 *.pyo
@@ -36,10 +43,18 @@ dist/
 
 *.db
 *.sqlite3
+*.sqlite
+storage.json
+data/
+runtime/
 
 
 staticfiles/
 media/
+materials/
+protocol_materials/
+uploads/
+files/
 
 
 .DS_Store
@@ -49,6 +64,21 @@ desktop.ini
 
 docker-data/
 docker-compose.override.yml
+
+# Local indexing and agent tooling
+graphify-out/
+.graphifyignore
+.codex/
+.agents/
+
+# Caches, logs and temporary files
+.cache/
+.tmp/
+tmp/
+temp/
+logs/
+*.tmp
+*.temp
 
 
 
