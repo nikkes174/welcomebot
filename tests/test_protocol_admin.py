@@ -27,6 +27,7 @@ from service.protocol_storage import (
     get_protocol,
     get_protocol_materials,
     initialize_protocol_storage,
+    persist_material_file_identities,
     replace_protocol_materials,
     set_protocol_price,
 )
@@ -401,6 +402,39 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             [item["text"] for item in await get_bundle_materials()],
             ["new back", "old back", "arms"],
         )
+
+    async def test_concurrent_material_edit_does_not_drop_file_identity(self):
+        original = {
+            "type": "document",
+            "file_id": "back-pdf",
+            "file_unique_id": "back-unique",
+            "caption": "old",
+            "caption_entities": [],
+        }
+        await replace_protocol_materials("back", [original])
+
+        replacement = {
+            **original,
+            "file_unique_id": None,
+            "caption": "edited",
+        }
+        await asyncio.gather(
+            replace_protocol_materials("back", [replacement]),
+            persist_material_file_identities(
+                "back",
+                [
+                    {
+                        **original,
+                        "file_sha256": "B" * 64,
+                    }
+                ],
+            ),
+        )
+
+        stored = await get_protocol_materials("back")
+        self.assertEqual(stored[0]["caption"], "edited")
+        self.assertEqual(stored[0]["file_unique_id"], "back-unique")
+        self.assertEqual(stored[0]["file_sha256"], "b" * 64)
 
     async def test_upload_order_album_last_item_and_duplicate_save(self):
         state = MemoryState(

@@ -693,6 +693,85 @@ async def update_protocol_purchase_materials(
     await asyncio.to_thread(_with_connection, operation)
 
 
+async def update_protocol_purchase_material_identities(
+    user_id: int,
+    protocol_code: str,
+    materials: list[dict],
+) -> None:
+    """Merge newly resolved identities into a purchase without stale writes."""
+
+    if protocol_code not in INDIVIDUAL_PROTOCOL_CODES:
+        raise ValueError("Unknown protocol")
+
+    identities_by_file_id = {}
+    for material in materials:
+        if not isinstance(material, dict):
+            continue
+        file_id = material.get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            continue
+        identity = {}
+        file_unique_id = material.get("file_unique_id")
+        if isinstance(file_unique_id, str) and file_unique_id:
+            identity["file_unique_id"] = file_unique_id
+        file_sha256 = material.get("file_sha256")
+        if isinstance(file_sha256, str) and file_sha256:
+            identity["file_sha256"] = file_sha256.lower()
+        if identity:
+            identities_by_file_id[file_id] = identity
+
+    if not identities_by_file_id:
+        return
+
+    def operation(connection):
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = connection.execute(
+                """
+                SELECT materials_json
+                FROM protocol_purchases
+                WHERE user_id = ? AND protocol_code = ?
+                """,
+                (user_id, protocol_code),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return
+
+            stored_materials = json.loads(row["materials_json"])
+            changed = False
+            for stored in stored_materials:
+                if not isinstance(stored, dict):
+                    continue
+                identity = identities_by_file_id.get(stored.get("file_id"))
+                if identity is None:
+                    continue
+                for key, value in identity.items():
+                    if not stored.get(key):
+                        stored[key] = value
+                        changed = True
+
+            if changed:
+                connection.execute(
+                    """
+                    UPDATE protocol_purchases
+                    SET materials_json = ?
+                    WHERE user_id = ? AND protocol_code = ?
+                    """,
+                    (
+                        _dump(stored_materials),
+                        user_id,
+                        protocol_code,
+                    ),
+                )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+    await asyncio.to_thread(_with_connection, operation)
+
+
 async def get_delivery(delivery_id: str) -> Optional[dict]:
     def operation(connection):
         row = connection.execute(

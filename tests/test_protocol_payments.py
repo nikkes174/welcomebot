@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import os
 import sqlite3
 import tempfile
@@ -20,6 +21,7 @@ from service.protocol_storage import (
     get_protocol,
     get_protocol_materials,
     initialize_protocol_storage,
+    persist_material_file_identities,
     replace_protocol_materials,
     set_protocol_price,
 )
@@ -347,6 +349,182 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         ]
 
         self.assertEqual(deduplicate_bundle_items(items), items)
+
+    async def test_pdf_content_hash_deduplicates_different_unique_ids(self):
+        files = {
+            "back-pdf": ("back-unique", b"same-pdf-content"),
+            "shoulders-pdf": ("shoulders-unique", b"same-pdf-content"),
+            "arms-pdf": ("arms-unique", b"same-pdf-content"),
+        }
+        for code, file_id in zip(INDIVIDUAL_PROTOCOL_CODES, files):
+            unique_id, _ = files[file_id]
+            await replace_protocol_materials(
+                code,
+                [
+                    {
+                        "type": "document",
+                        "file_id": file_id,
+                        "file_unique_id": unique_id,
+                        "file_name": "recommendations.pdf",
+                        "mime_type": "application/pdf",
+                        "caption": "",
+                        "caption_entities": [],
+                    }
+                ],
+            )
+
+        bot = fake_bot()
+        bot.get_file = AsyncMock(
+            side_effect=lambda file_id: SimpleNamespace(file_path=file_id)
+        )
+
+        async def download_file(file_path, destination=None, **kwargs):
+            destination.write(files[file_path][1])
+            return destination
+
+        bot.download_file = AsyncMock(side_effect=download_file)
+        _, snapshot, delivery = await self.service._material_snapshot(
+            "all",
+            bot,
+        )
+
+        self.assertEqual(
+            [item["material"]["file_id"] for item in delivery],
+            ["back-pdf"],
+        )
+        expected_sha256 = hashlib.sha256(b"same-pdf-content").hexdigest()
+        self.assertTrue(
+            all(
+                material["file_sha256"] == expected_sha256
+                for materials in snapshot.values()
+                for material in materials
+            )
+        )
+        self.assertEqual(bot.download_file.await_count, 3)
+
+    async def test_hashes_survive_restart_without_redownloading_files(self):
+        contents = {
+            "back-pdf": b"back-pdf",
+            "shoulders-pdf": b"shoulders-pdf",
+            "arms-pdf": b"arms-pdf",
+        }
+        for code, file_id in zip(INDIVIDUAL_PROTOCOL_CODES, contents):
+            await replace_protocol_materials(
+                code,
+                [
+                    {
+                        "type": "document",
+                        "file_id": file_id,
+                        "file_unique_id": f"{file_id}-unique",
+                        "file_name": "training.pdf",
+                        "mime_type": "application/pdf",
+                        "caption": "",
+                        "caption_entities": [],
+                    }
+                ],
+            )
+
+        first_bot = fake_bot()
+        first_bot.get_file = AsyncMock(
+            side_effect=lambda file_id: SimpleNamespace(file_path=file_id)
+        )
+
+        async def first_download(file_path, destination=None, **kwargs):
+            destination.write(contents[file_path])
+            return destination
+
+        first_bot.download_file = AsyncMock(side_effect=first_download)
+        await self.service._material_snapshot("all", first_bot)
+        self.assertEqual(first_bot.download_file.await_count, 3)
+
+        restarted_service = PaymentService(self.provider)
+        second_bot = fake_bot()
+        second_bot.get_file = AsyncMock()
+        second_bot.download_file = AsyncMock()
+        try:
+            await restarted_service._material_snapshot("all", second_bot)
+        finally:
+            await restarted_service.stop()
+
+        self.assertEqual(second_bot.get_file.await_count, 0)
+        self.assertEqual(second_bot.download_file.await_count, 0)
+        for code in INDIVIDUAL_PROTOCOL_CODES:
+            stored = await get_protocol_materials(code)
+            self.assertTrue(stored[0]["file_sha256"])
+
+    async def test_failed_hash_download_keeps_files_in_purchase_delivery(self):
+        bot = fake_bot()
+        bot.get_file = AsyncMock(side_effect=OSError("Telegram unavailable"))
+        order = await self.service.create_payment(203, "all", bot)
+
+        self.assertEqual(len(order["delivery_materials"]), 6)
+        await self._pay_order(order, bot=bot)
+        await self._wait_for_jobs()
+        paid_order = await payment_storage.get_order(order["order_id"])
+        delivery = await payment_storage.get_delivery(
+            paid_order["initial_delivery_id"]
+        )
+        self.assertEqual(len(delivery["materials"]), 6)
+        self.assertEqual(bot.send_document.await_count, 3)
+
+    async def test_purchase_identity_update_preserves_a_newer_material_snapshot(
+        self,
+    ):
+        order = await self.service.create_payment(204, "back")
+        await self._pay_order(order)
+        stale_snapshot = (
+            await payment_storage.get_protocol_purchase_materials(
+                204,
+                ("back",),
+            )
+        )["back"]
+        stale_file = next(
+            material
+            for material in stale_snapshot
+            if material.get("type") == "document"
+        )
+        edited_snapshot = [
+            {
+                **stale_file,
+                "caption": "edited after purchase",
+            },
+            *(
+                material
+                for material in stale_snapshot
+                if material is not stale_file
+            ),
+        ]
+        await payment_storage.update_protocol_purchase_materials(
+            204,
+            "back",
+            edited_snapshot,
+        )
+
+        await payment_storage.update_protocol_purchase_material_identities(
+            204,
+            "back",
+            [
+                {
+                    "file_id": stale_file["file_id"],
+                    "file_unique_id": "resolved-unique",
+                    "file_sha256": "A" * 64,
+                }
+            ],
+        )
+        stored = (
+            await payment_storage.get_protocol_purchase_materials(
+                204,
+                ("back",),
+            )
+        )["back"]
+        stored_file = next(
+            material
+            for material in stored
+            if material.get("file_id") == stale_file["file_id"]
+        )
+        self.assertEqual(stored_file["caption"], "edited after purchase")
+        self.assertEqual(stored_file["file_unique_id"], "resolved-unique")
+        self.assertEqual(stored_file["file_sha256"], "a" * 64)
 
     async def test_legacy_files_are_hashed_once_and_persisted(self):
         contents = {

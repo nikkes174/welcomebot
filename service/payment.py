@@ -530,56 +530,19 @@ class PaymentService:
             if code in materials_by_code and isinstance(material, dict):
                 materials_by_code[code].append(material)
 
-        try:
-            purchases = await payment_storage.get_protocol_purchase_materials(
-                user_id,
-                INDIVIDUAL_PROTOCOL_CODES,
-            )
-        except Exception:
-            logging.exception(
-                "Could not load purchases to persist bundle file identities"
-            )
-            purchases = {}
-
         for code in INDIVIDUAL_PROTOCOL_CODES:
-            identities_by_file_id = {
-                material.get("file_id"): material
-                for material in materials_by_code[code]
-                if isinstance(material.get("file_id"), str)
-                and material.get("file_id")
-                and (
-                    material.get("file_unique_id")
-                    or material.get("file_sha256")
+            try:
+                await payment_storage.update_protocol_purchase_material_identities(
+                    user_id,
+                    code,
+                    materials_by_code[code],
                 )
-            }
-            purchased_materials = purchases.get(code)
-            if purchased_materials is not None:
-                updated = []
-                changed = False
-                for stored in purchased_materials:
-                    material = dict(stored)
-                    identity = identities_by_file_id.get(
-                        material.get("file_id")
-                    )
-                    if identity is not None:
-                        for key in ("file_unique_id", "file_sha256"):
-                            if not material.get(key) and identity.get(key):
-                                material[key] = identity[key]
-                                changed = True
-                    updated.append(material)
-                if changed:
-                    try:
-                        await payment_storage.update_protocol_purchase_materials(
-                            user_id,
-                            code,
-                            updated,
-                        )
-                    except Exception:
-                        logging.exception(
-                            "Could not persist purchased file identities "
-                            "for protocol %s",
-                            code,
-                        )
+            except Exception:
+                logging.exception(
+                    "Could not persist purchased file identities "
+                    "for protocol %s",
+                    code,
+                )
 
             if materials_by_code[code]:
                 try:
@@ -755,7 +718,7 @@ class PaymentService:
                         identity_cache,
                     )
                     if code in purchases:
-                        await payment_storage.update_protocol_purchase_materials(
+                        await payment_storage.update_protocol_purchase_material_identities(
                             user_id,
                             code,
                             materials,

@@ -28,7 +28,11 @@ def _database_path() -> str:
 def _with_connection(operation):
     database_path = _database_path()
     os.makedirs(os.path.dirname(database_path), exist_ok=True)
-    connection = sqlite3.connect(database_path, timeout=30)
+    connection = sqlite3.connect(
+        database_path,
+        timeout=30,
+        isolation_level=None,
+    )
     connection.row_factory = sqlite3.Row
 
     try:
@@ -162,23 +166,55 @@ async def replace_protocol_materials(
         raise ValueError("Materials cannot be empty")
     if not all(isinstance(material, dict) for material in materials):
         raise ValueError("Each material must be an object")
-    serialized_materials = json.dumps(
-        materials,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-
     def operation(connection):
-        cursor = connection.execute(
-            """
-            UPDATE protocols
-            SET materials_json = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE code = ?
-            """,
-            (serialized_materials, code),
-        )
-        if cursor.rowcount != 1:
-            raise ValueError("Unknown protocol")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = connection.execute(
+                "SELECT materials_json FROM protocols WHERE code = ?",
+                (code,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Unknown protocol")
+
+            existing_materials = json.loads(row["materials_json"])
+            identities_by_file_id = {
+                material.get("file_id"): material
+                for material in existing_materials
+                if isinstance(material, dict)
+                and isinstance(material.get("file_id"), str)
+                and material.get("file_id")
+            }
+            replacement = []
+            for material in materials:
+                material = dict(material)
+                existing = identities_by_file_id.get(material.get("file_id"))
+                if existing is not None:
+                    for key in ("file_unique_id", "file_sha256"):
+                        if not material.get(key) and existing.get(key):
+                            material[key] = existing[key]
+                replacement.append(material)
+
+            cursor = connection.execute(
+                """
+                UPDATE protocols
+                SET materials_json = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE code = ?
+                """,
+                (
+                    json.dumps(
+                        replacement,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    code,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Unknown protocol")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
 
     await asyncio.to_thread(_with_connection, operation)
 
@@ -204,7 +240,7 @@ async def persist_material_file_identities(
             identity["file_unique_id"] = file_unique_id
         file_sha256 = material.get("file_sha256")
         if isinstance(file_sha256, str) and file_sha256:
-            identity["file_sha256"] = file_sha256
+            identity["file_sha256"] = file_sha256.lower()
         if identity:
             identities_by_file_id[file_id] = identity
 
@@ -212,40 +248,47 @@ async def persist_material_file_identities(
         return
 
     def operation(connection):
-        row = connection.execute(
-            "SELECT materials_json FROM protocols WHERE code = ?",
-            (code,),
-        ).fetchone()
-        if row is None:
-            return
-        stored_materials = json.loads(row["materials_json"])
-        changed = False
-        for material in stored_materials:
-            if not isinstance(material, dict):
-                continue
-            identity = identities_by_file_id.get(material.get("file_id"))
-            if identity is None:
-                continue
-            for key, value in identity.items():
-                if not material.get(key):
-                    material[key] = value
-                    changed = True
-        if changed:
-            connection.execute(
-                """
-                UPDATE protocols
-                SET materials_json = ?
-                WHERE code = ?
-                """,
-                (
-                    json.dumps(
-                        stored_materials,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = connection.execute(
+                "SELECT materials_json FROM protocols WHERE code = ?",
+                (code,),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return
+            stored_materials = json.loads(row["materials_json"])
+            changed = False
+            for material in stored_materials:
+                if not isinstance(material, dict):
+                    continue
+                identity = identities_by_file_id.get(material.get("file_id"))
+                if identity is None:
+                    continue
+                for key, value in identity.items():
+                    if not material.get(key):
+                        material[key] = value
+                        changed = True
+            if changed:
+                connection.execute(
+                    """
+                    UPDATE protocols
+                    SET materials_json = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE code = ?
+                    """,
+                    (
+                        json.dumps(
+                            stored_materials,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                        code,
                     ),
-                    code,
-                ),
-            )
+                )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
 
     await asyncio.to_thread(_with_connection, operation)
 

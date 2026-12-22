@@ -47,13 +47,21 @@ def extract_material(message: Message) -> Optional[dict]:
             continue
         if media_type == "photo":
             media = media[-1]
-        return {
+        material = {
             "type": media_type,
             "file_id": media.file_id,
             "file_unique_id": getattr(media, "file_unique_id", None),
             "caption": message.caption or "",
             "caption_entities": serialize_entities(message.caption_entities),
         }
+        if media_type == "document":
+            file_name = getattr(media, "file_name", None)
+            mime_type = getattr(media, "mime_type", None)
+            if file_name:
+                material["file_name"] = file_name
+            if mime_type:
+                material["mime_type"] = mime_type
+        return material
     return None
 
 
@@ -71,6 +79,17 @@ def material_identity_tokens(material: dict) -> set[tuple[str, str]]:
     if isinstance(file_id, str) and file_id:
         identities.add(("file_id", file_id))
     return identities
+
+
+def _needs_content_hash(material: dict) -> bool:
+    """Return whether the material must be compared by its bytes.
+
+    Telegram documents are the protocol PDFs in practice. Hashing every
+    document also keeps old uploads, which did not store MIME metadata,
+    compatible with content-based bundle deduplication.
+    """
+
+    return material.get("type") == "document"
 
 
 def deduplicate_bundle_items(items: list[dict]) -> list[dict]:
@@ -160,10 +179,43 @@ async def resolve_material_file_identities(
         if material.get("type") not in SUPPORTED_MEDIA:
             resolved_items.append(item)
             continue
+        file_sha256 = material.get("file_sha256")
+        has_sha256 = isinstance(file_sha256, str) and bool(file_sha256)
+        if has_sha256:
+            identity = {"file_sha256": file_sha256.lower()}
+            file_id = material.get("file_id")
+            if isinstance(file_id, str) and file_id:
+                resolved_by_file_id[file_id] = {
+                    **(resolved_by_file_id.get(file_id) or {}),
+                    **identity,
+                }
+            material["file_sha256"] = identity["file_sha256"]
+            file_unique_id = material.get("file_unique_id")
+            if isinstance(file_unique_id, str) and file_unique_id:
+                unique_cache_key = f"unique:{file_unique_id}"
+                resolved_by_file_id[unique_cache_key] = {
+                    **(resolved_by_file_id.get(unique_cache_key) or {}),
+                    **identity,
+                }
+            resolved_items.append(item)
+            continue
+
+        file_unique_id = material.get("file_unique_id")
+        unique_cache_key = (
+            f"unique:{file_unique_id}"
+            if isinstance(file_unique_id, str) and file_unique_id
+            else None
+        )
         if (
-            material.get("file_unique_id")
-            or material.get("file_sha256")
+            unique_cache_key is not None
+            and unique_cache_key in resolved_by_file_id
         ):
+            identity = resolved_by_file_id[unique_cache_key]
+            if identity:
+                material.update(identity)
+            resolved_items.append(item)
+            continue
+        if not _needs_content_hash(material) and file_unique_id:
             resolved_items.append(item)
             continue
 
@@ -176,25 +228,41 @@ async def resolve_material_file_identities(
             if bot is not None:
                 try:
                     telegram_file = await bot.get_file(file_id)
-                    file_unique_id = _field(
+                    telegram_file_unique_id = _field(
                         telegram_file,
                         "file_unique_id",
                     )
-                    if isinstance(file_unique_id, str) and file_unique_id:
-                        identity = {"file_unique_id": file_unique_id}
-                    else:
-                        file_path = _field(telegram_file, "file_path")
-                        if file_path:
-                            destination = io.BytesIO()
-                            await bot.download_file(
-                                file_path,
-                                destination=destination,
-                            )
-                            identity = {
-                                "file_sha256": hashlib.sha256(
-                                    destination.getvalue()
-                                ).hexdigest()
-                            }
+                    file_path = _field(telegram_file, "file_path")
+                    if (
+                        isinstance(telegram_file_unique_id, str)
+                        and telegram_file_unique_id
+                    ):
+                        identity = {
+                            "file_unique_id": telegram_file_unique_id
+                        }
+                    if file_path and _needs_content_hash(material):
+                        destination = io.BytesIO()
+                        await bot.download_file(
+                            file_path,
+                            destination=destination,
+                        )
+                        identity = {
+                            **(identity or {}),
+                            "file_sha256": hashlib.sha256(
+                                destination.getvalue()
+                            ).hexdigest(),
+                        }
+                    elif file_path and identity is None:
+                        destination = io.BytesIO()
+                        await bot.download_file(
+                            file_path,
+                            destination=destination,
+                        )
+                        identity = {
+                            "file_sha256": hashlib.sha256(
+                                destination.getvalue()
+                            ).hexdigest()
+                        }
                 except Exception:
                     logging.warning(
                         "Could not determine a reliable identity for a "
@@ -202,6 +270,8 @@ async def resolve_material_file_identities(
                         exc_info=True,
                     )
             resolved_by_file_id[file_id] = identity
+            if unique_cache_key is not None:
+                resolved_by_file_id[unique_cache_key] = identity
 
         identity = resolved_by_file_id[file_id]
         if identity:
