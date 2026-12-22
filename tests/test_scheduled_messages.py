@@ -687,6 +687,105 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_canceled_before_send_releases_claim_without_cooldown(self):
+        await self._allow()
+        first = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+
+        async def prepare(processor, job, now):
+            replacement = await schedule_purchase_reminder(
+                job["user_id"],
+                "shoulders",
+                now=now,
+                scheduled_at=now,
+            )
+            self.assertIsNotNone(replacement)
+            return "unused", None
+
+        with patch.object(
+            ScheduledMessageProcessor,
+            "_prepare_message",
+            new=prepare,
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+
+        stored = await get_scheduled_message(first["id"])
+        self.assertEqual(stored["status"], "canceled")
+        self.assertIsNone(stored["claimed_at"])
+        bot.send_message.assert_not_awaited()
+        self.assertIsNotNone(
+            await schedule_purchase_reminder(
+                1001,
+                "arms",
+                now=self.base + timedelta(hours=1),
+                scheduled_at=self.base + timedelta(hours=1),
+            )
+        )
+
+    async def test_cancellation_during_payment_status_check_releases_claim(self):
+        await self._allow()
+        await self._order_with_status(1001, "back", "pending-order", "pending")
+        first = await schedule_purchase_reminder(
+            1001,
+            "back",
+            order_id="pending-order",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def refresh_order_status(order_id):
+            self.assertEqual(order_id, "pending-order")
+            entered.set()
+            await release.wait()
+            return "pending"
+
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ), patch.object(
+            scheduled_module.payment_service,
+            "refresh_order_status",
+            side_effect=refresh_order_status,
+        ):
+            processor_task = asyncio.create_task(
+                ScheduledMessageProcessor(bot).process_due(self.base)
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            replacement = await schedule_purchase_reminder(
+                1001,
+                "shoulders",
+                now=self.base,
+                scheduled_at=self.base,
+            )
+            self.assertIsNotNone(replacement)
+            self.assertIsNotNone(
+                (await get_scheduled_message(first["id"]))["claimed_at"]
+            )
+            release.set()
+            await processor_task
+
+        stored = await get_scheduled_message(first["id"])
+        self.assertEqual(stored["status"], "canceled")
+        self.assertIsNone(stored["claimed_at"])
+        bot.send_message.assert_not_awaited()
+        self.assertIsNotNone(
+            await schedule_purchase_reminder(
+                1001,
+                "arms",
+                now=self.base + timedelta(hours=1),
+                scheduled_at=self.base + timedelta(hours=1),
+            )
+        )
+
     async def test_replacement_cannot_send_in_parallel_with_inflight_message(self):
         await self._allow()
         await schedule_purchase_reminder(

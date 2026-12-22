@@ -451,6 +451,29 @@ async def defer_scheduled_message(
     return await asyncio.to_thread(_with_connection, operation)
 
 
+async def release_canceled_scheduled_message_claim(message_id: int) -> bool:
+    """Release a claim that was canceled before delivery started."""
+
+    def operation(connection):
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            result = connection.execute(
+                """
+                UPDATE scheduled_messages
+                SET claimed_at = NULL, updated_at = ?
+                WHERE id = ? AND status = 'canceled' AND claimed_at IS NOT NULL
+                """,
+                (_timestamp(), message_id),
+            )
+            connection.commit()
+            return result.rowcount == 1
+        except Exception:
+            connection.rollback()
+            raise
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
 async def mark_scheduled_message_sent(
     message_id: int,
     sent_at: Optional[datetime] = None,

@@ -37,6 +37,7 @@ from service.scheduled_messages_storage import (
     mark_scheduled_message_sent,
     mark_scheduled_message_skipped,
     recover_processing_scheduled_messages,
+    release_canceled_scheduled_message_claim,
 )
 
 
@@ -119,9 +120,11 @@ class ScheduledMessageProcessor:
             message_id = job["id"]
             if not await claim_scheduled_message(message_id, current):
                 continue
+            send_started = False
             try:
                 prepared = await self._prepare_message(job, current)
                 if prepared is None:
+                    await release_canceled_scheduled_message_claim(message_id)
                     continue
                 text, reply_markup = prepared
                 current_job = await get_scheduled_message(message_id)
@@ -129,6 +132,7 @@ class ScheduledMessageProcessor:
                     current_job is None
                     or current_job["status"] != "processing"
                 ):
+                    await release_canceled_scheduled_message_claim(message_id)
                     continue
                 if not await get_marketing_consent(job["user_id"]):
                     await mark_scheduled_message_skipped(
@@ -149,6 +153,16 @@ class ScheduledMessageProcessor:
                         "Product was purchased before reminder",
                     )
                     continue
+
+                current_job = await get_scheduled_message(message_id)
+                if (
+                    current_job is None
+                    or current_job["status"] != "processing"
+                ):
+                    await release_canceled_scheduled_message_claim(message_id)
+                    continue
+
+                send_started = True
                 await self.bot.send_message(
                     job["user_id"],
                     text,
@@ -159,6 +173,14 @@ class ScheduledMessageProcessor:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                if not send_started and await release_canceled_scheduled_message_claim(
+                    message_id
+                ):
+                    logger.info(
+                        "Purchase reminder %s was canceled before delivery",
+                        message_id,
+                    )
+                    continue
                 # A Telegram error can have an unknown delivery outcome. Never
                 # retry it automatically: duplicate advertising messages are
                 # worse than a failed reminder.
