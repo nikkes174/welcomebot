@@ -10,6 +10,7 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
 from config import (
+    MARKETING_CONSENT_URL,
     PURCHASE_REMINDER_CHECK_INTERVAL_SECONDS,
     PURCHASE_REMINDER_ENABLED,
 )
@@ -44,6 +45,12 @@ logger = logging.getLogger(__name__)
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _marketing_consent_is_configured() -> bool:
+    return isinstance(MARKETING_CONSENT_URL, str) and bool(
+        MARKETING_CONSENT_URL.strip()
+    )
 
 
 class ScheduledMessageProcessor:
@@ -94,6 +101,8 @@ class ScheduledMessageProcessor:
     async def process_due(self, now: Optional[datetime] = None) -> None:
         if not PURCHASE_REMINDER_ENABLED or self.bot is None:
             return
+        if not _marketing_consent_is_configured():
+            return
 
         current = now or _utc_now()
         recovered = await recover_processing_scheduled_messages(
@@ -121,6 +130,25 @@ class ScheduledMessageProcessor:
                     or current_job["status"] != "processing"
                 ):
                     continue
+                if not await get_marketing_consent(job["user_id"]):
+                    await mark_scheduled_message_skipped(
+                        message_id,
+                        "Marketing consent is not granted",
+                    )
+                    continue
+                if await payment_service.has_access(
+                    job["user_id"],
+                    job["protocol_code"],
+                ):
+                    await cancel_purchase_reminders_after_purchase(
+                        job["user_id"],
+                        job["protocol_code"],
+                    )
+                    await mark_scheduled_message_skipped(
+                        message_id,
+                        "Product was purchased before reminder",
+                    )
+                    continue
                 await self.bot.send_message(
                     job["user_id"],
                     text,
@@ -134,7 +162,12 @@ class ScheduledMessageProcessor:
                 # A Telegram error can have an unknown delivery outcome. Never
                 # retry it automatically: duplicate advertising messages are
                 # worse than a failed reminder.
-                await mark_scheduled_message_failed(message_id, str(error))
+                await mark_scheduled_message_failed(
+                    message_id,
+                    str(error),
+                    cancel_user_active=True,
+                    delivery_unknown=True,
+                )
                 logger.exception(
                     "Could not deliver purchase reminder %s; retry suppressed",
                     message_id,
@@ -212,6 +245,10 @@ class ScheduledMessageProcessor:
 
         payment_state = await self._check_related_payment(job, now)
         if payment_state == "paid":
+            await cancel_purchase_reminders_after_purchase(
+                user_id,
+                protocol_code,
+            )
             await mark_scheduled_message_skipped(
                 message_id,
                 "Related payment is already confirmed",
@@ -241,37 +278,109 @@ class ScheduledMessageProcessor:
         job: dict,
         now: datetime,
     ) -> str:
-        order_id = job.get("order_id")
-        if not order_id:
-            active = await payment_storage.get_active_order(
+        del now  # Kept in the signature for the processor's time-aware API.
+
+        linked_order_id = job.get("order_id")
+        if linked_order_id:
+            linked_order = await payment_storage.get_order(linked_order_id)
+            if linked_order is None:
+                return "unknown"
+            linked_order = dict(linked_order)
+            linked_order.setdefault("order_id", linked_order_id)
+            linked_order.setdefault("protocol_code", job["protocol_code"])
+            orders = [linked_order]
+            related_orders = await payment_storage.get_related_orders(
                 job["user_id"],
                 job["protocol_code"],
             )
-            order_id = active["order_id"] if active else None
-        if not order_id:
-            return "ready"
-
-        order = await payment_storage.get_order(order_id)
-        if order is None:
-            return "unknown" if job.get("order_id") else "ready"
-        if order["status"] == "succeeded":
-            return "paid"
-        if order["status"] == "canceled":
-            return "ready"
-
-        try:
-            status = await payment_service.refresh_order_status(order_id)
-        except Exception:
-            logger.exception(
-                "Could not refresh payment %s before purchase reminder",
-                order_id,
+            known_ids = {linked_order["order_id"]}
+            orders.extend(
+                order
+                for order in related_orders
+                if order.get("order_id") not in known_ids
             )
-            return "unknown"
-        if status == "succeeded":
-            return "paid"
-        if status == "canceled":
+        else:
+            orders = await payment_storage.get_related_orders(
+                job["user_id"],
+                job["protocol_code"],
+            )
+        if not orders:
             return "ready"
-        return "unknown"
+
+        states: list[tuple[str, str]] = []
+        for order in orders:
+            order = dict(order)
+            order_id = order.get("order_id")
+            protocol_code = order.get("protocol_code", job["protocol_code"])
+            local_status = order.get("status")
+            if local_status in {"succeeded", "canceled"}:
+                states.append((protocol_code, local_status))
+                continue
+            if local_status == "pending":
+                if not order_id:
+                    states.append((protocol_code, "unknown"))
+                    continue
+                try:
+                    status = await payment_service.refresh_order_status(
+                        order_id
+                    )
+                except Exception:
+                    logger.exception(
+                        "Could not refresh payment %s before purchase reminder",
+                        order_id,
+                    )
+                    status = "unknown"
+                if status not in {
+                    "pending",
+                    "succeeded",
+                    "canceled",
+                    "waiting_for_capture",
+                    "creating",
+                    "review",
+                    "unknown",
+                }:
+                    status = "unknown"
+                states.append((protocol_code, status))
+                continue
+            if local_status in {
+                "waiting_for_capture",
+                "creating",
+                "review",
+            }:
+                states.append((protocol_code, local_status))
+            else:
+                states.append((protocol_code, "unknown"))
+
+        deferred_states = {
+            "waiting_for_capture",
+            "creating",
+            "review",
+            "unknown",
+        }
+        if any(state in deferred_states for _, state in states):
+            return "unknown"
+
+        requested = job["protocol_code"]
+        if requested == "all":
+            if any(
+                code == "all" and state == "succeeded"
+                for code, state in states
+            ):
+                return "paid"
+            if all(
+                any(code == individual and state == "succeeded" for code, state in states)
+                for individual in INDIVIDUAL_PROTOCOL_CODES
+            ):
+                return "paid"
+        elif any(
+            code in {requested, "all"} and state == "succeeded"
+            for code, state in states
+        ):
+            return "paid"
+
+        # pending is intentionally considered unfinished and therefore still
+        # eligible for a reminder; canceled orders are eligible as well.
+        return "ready"
 
 
 scheduled_message_processor = ScheduledMessageProcessor()

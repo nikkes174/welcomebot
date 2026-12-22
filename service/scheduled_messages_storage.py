@@ -7,7 +7,11 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from config import PROTOCOL_DB_PATH
+from config import (
+    MARKETING_CONSENT_URL,
+    PROTOCOL_DB_PATH,
+    PURCHASE_REMINDER_ENABLED,
+)
 from service.protocol_storage import INDIVIDUAL_PROTOCOL_CODES
 
 
@@ -41,6 +45,12 @@ def _as_utc(value: Optional[datetime]) -> datetime:
 
 def _timestamp(value: Optional[datetime] = None) -> str:
     return _as_utc(value).isoformat()
+
+
+def _marketing_consent_is_configured() -> bool:
+    return isinstance(MARKETING_CONSENT_URL, str) and bool(
+        MARKETING_CONSENT_URL.strip()
+    )
 
 
 def _database_schema(connection: sqlite3.Connection) -> None:
@@ -113,6 +123,7 @@ def _cancel_active_in_transaction(
     user_id: int,
     reason: str,
     protocol_codes: Optional[tuple[str, ...]] = None,
+    exclude_message_id: Optional[int] = None,
 ) -> int:
     clauses = [
         "user_id = ?",
@@ -123,6 +134,9 @@ def _cancel_active_in_transaction(
         placeholders = ",".join("?" for _ in protocol_codes)
         clauses.append(f"protocol_code IN ({placeholders})")
         parameters.extend(protocol_codes)
+    if exclude_message_id is not None:
+        clauses.append("id != ?")
+        parameters.append(exclude_message_id)
     result = connection.execute(
         f"""
         UPDATE scheduled_messages
@@ -225,6 +239,8 @@ async def schedule_purchase_reminder(
         raise ValueError("Unknown protocol")
     if cooldown_hours < 0:
         raise ValueError("Cooldown cannot be negative")
+    if not PURCHASE_REMINDER_ENABLED or not _marketing_consent_is_configured():
+        return None
 
     current = _as_utc(now)
     due_at = _as_utc(scheduled_at) if scheduled_at else current
@@ -249,11 +265,11 @@ async def schedule_purchase_reminder(
                 "SELECT allowed FROM marketing_consents WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
-            if consent is not None and not bool(consent["allowed"]):
+            if consent is None or not bool(consent["allowed"]):
                 _cancel_active_in_transaction(
                     connection,
                     user_id,
-                    "Marketing reminders disabled by user",
+                    "Marketing reminders require explicit consent",
                 )
                 connection.commit()
                 return None
@@ -264,7 +280,7 @@ async def schedule_purchase_reminder(
                 SELECT id FROM scheduled_messages
                 WHERE user_id = ?
                   AND message_type = ?
-                  AND status = 'sent'
+                  AND status IN ('sent', 'failed')
                   AND sent_at >= ?
                 LIMIT 1
                 """,
@@ -387,7 +403,21 @@ async def claim_scheduled_message(
                 """
                 UPDATE scheduled_messages
                 SET status = 'processing', claimed_at = ?, updated_at = ?
-                WHERE id = ? AND status = 'pending' AND scheduled_at <= ?
+                WHERE id = ?
+                  AND status = 'pending'
+                  AND scheduled_at <= ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM scheduled_messages in_flight
+                      WHERE in_flight.user_id = scheduled_messages.user_id
+                        AND in_flight.id != scheduled_messages.id
+                        AND (
+                            in_flight.status = 'processing'
+                            OR (
+                                in_flight.status = 'canceled'
+                                AND in_flight.claimed_at IS NOT NULL
+                            )
+                        )
+                  )
                 """,
                 (now_text, now_text, message_id, now_text),
             )
@@ -426,17 +456,59 @@ async def mark_scheduled_message_sent(
     sent_at: Optional[datetime] = None,
 ) -> bool:
     def operation(connection):
-        now_text = _timestamp()
-        result = connection.execute(
-            """
-            UPDATE scheduled_messages
-            SET status = 'sent', sent_at = ?, claimed_at = NULL,
-                updated_at = ?, last_error = NULL
-            WHERE id = ? AND status = 'processing'
-            """,
-            (_timestamp(sent_at), now_text, message_id),
-        )
-        return result.rowcount == 1
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = connection.execute(
+                """
+                SELECT user_id, status, claimed_at
+                FROM scheduled_messages
+                WHERE id = ?
+                """,
+                (message_id,),
+            ).fetchone()
+            if row is None or not (
+                row["status"] == "processing"
+                or (
+                    row["status"] == "canceled"
+                    and row["claimed_at"] is not None
+                )
+            ):
+                connection.commit()
+                return False
+
+            now_text = _timestamp()
+            result = connection.execute(
+                """
+                UPDATE scheduled_messages
+                SET status = 'sent', sent_at = ?, claimed_at = NULL,
+                    updated_at = ?, last_error = NULL
+                WHERE id = ?
+                  AND (
+                      status = 'processing'
+                      OR (status = 'canceled' AND claimed_at IS NOT NULL)
+                  )
+                """,
+                (_timestamp(sent_at), now_text, message_id),
+            )
+            if result.rowcount != 1:
+                connection.commit()
+                return False
+
+            # The Telegram call may overlap a user's next product selection.
+            # Keep this delivery as the source of truth and cancel the
+            # replacement in the same transaction, preserving the 24-hour
+            # cooldown for all future scheduling attempts.
+            _cancel_active_in_transaction(
+                connection,
+                row["user_id"],
+                "A reminder was delivered; 24-hour cooldown is active",
+                exclude_message_id=message_id,
+            )
+            connection.commit()
+            return True
+        except Exception:
+            connection.rollback()
+            raise
 
     return await asyncio.to_thread(_with_connection, operation)
 
@@ -451,7 +523,11 @@ async def mark_scheduled_message_skipped(
             UPDATE scheduled_messages
             SET status = 'skipped', claimed_at = NULL, updated_at = ?,
                 last_error = ?
-            WHERE id = ? AND status IN ('pending', 'processing')
+            WHERE id = ?
+              AND (
+                  status IN ('pending', 'processing')
+                  OR (status = 'canceled' AND claimed_at IS NOT NULL)
+              )
             """,
             (_timestamp(), reason[:4000], message_id),
         )
@@ -463,19 +539,65 @@ async def mark_scheduled_message_skipped(
 async def mark_scheduled_message_failed(
     message_id: int,
     error: str,
+    *,
+    cancel_user_active: bool = False,
+    delivery_unknown: bool = False,
 ) -> bool:
     def operation(connection):
-        now_text = _timestamp()
-        result = connection.execute(
-            """
-            UPDATE scheduled_messages
-            SET status = 'failed', attempts = attempts + 1,
-                claimed_at = NULL, updated_at = ?, last_error = ?
-            WHERE id = ? AND status IN ('pending', 'processing')
-            """,
-            (now_text, error[:4000], message_id),
-        )
-        return result.rowcount == 1
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = connection.execute(
+                "SELECT user_id FROM scheduled_messages WHERE id = ?",
+                (message_id,),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return False
+
+            now_text = _timestamp()
+            stored_error = (
+                f"Delivery outcome is uncertain: {error}"
+                if delivery_unknown
+                else error
+            )
+            result = connection.execute(
+                """
+                UPDATE scheduled_messages
+                SET status = 'failed', attempts = attempts + 1,
+                    claimed_at = NULL, updated_at = ?, last_error = ?,
+                    sent_at = CASE
+                        WHEN ? THEN COALESCE(sent_at, ?)
+                        ELSE sent_at
+                    END
+                WHERE id = ?
+                  AND (
+                      status IN ('pending', 'processing')
+                      OR (status = 'canceled' AND claimed_at IS NOT NULL)
+                  )
+                """,
+                (
+                    now_text,
+                    stored_error[:4000],
+                    int(delivery_unknown),
+                    now_text,
+                    message_id,
+                ),
+            )
+            if cancel_user_active:
+                # A Telegram exception has an unknown delivery outcome. Any
+                # replacement must be canceled as well, or it could resend
+                # the same advertisement inside the cooldown window.
+                _cancel_active_in_transaction(
+                    connection,
+                    row["user_id"],
+                    "Delivery outcome is uncertain; automatic retry suppressed",
+                    exclude_message_id=message_id,
+                )
+            connection.commit()
+            return result.rowcount == 1
+        except Exception:
+            connection.rollback()
+            raise
 
     return await asyncio.to_thread(_with_connection, operation)
 
@@ -487,23 +609,48 @@ async def recover_processing_scheduled_messages(
 
     def operation(connection):
         now_text = _timestamp()
-        result = connection.execute(
-            """
-            UPDATE scheduled_messages
-            SET status = 'failed', attempts = attempts + 1,
-                claimed_at = NULL, updated_at = ?,
-                last_error = ?
-            WHERE status = 'processing'
-              AND (claimed_at IS NULL OR claimed_at <= ?)
-            """,
-            (
-                now_text,
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            stale_rows = connection.execute(
+                """
+                SELECT id, user_id
+                FROM scheduled_messages
+                WHERE (
+                        status = 'processing'
+                        OR (
+                            status = 'canceled'
+                            AND claimed_at IS NOT NULL
+                        )
+                    )
+                  AND (claimed_at IS NULL OR claimed_at <= ?)
+                """,
+                (cutoff,),
+            ).fetchall()
+            reason = (
                 "Worker restarted after claiming the reminder; automatic "
-                "retry suppressed because delivery outcome is uncertain.",
-                cutoff,
-            ),
-        )
-        return result.rowcount or 0
+                "retry suppressed because delivery outcome is uncertain."
+            )
+            for row in stale_rows:
+                connection.execute(
+                    """
+                    UPDATE scheduled_messages
+                    SET status = 'failed', attempts = attempts + 1,
+                        claimed_at = NULL, updated_at = ?,
+                        last_error = ?, sent_at = COALESCE(sent_at, ?)
+                    WHERE id = ?
+                    """,
+                    (now_text, reason, now_text, row["id"]),
+                )
+                _cancel_active_in_transaction(
+                    connection,
+                    row["user_id"],
+                    "Delivery outcome is uncertain; automatic retry suppressed",
+                )
+            connection.commit()
+            return len(stale_rows)
+        except Exception:
+            connection.rollback()
+            raise
 
     return await asyncio.to_thread(_with_connection, operation)
 

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from service import payment_storage
 import service.scheduled_messages as scheduled_module
+import service.scheduled_messages_storage as scheduled_storage_module
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     initialize_protocol_storage,
@@ -38,6 +39,20 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             self.temp_dir.name,
             "protocols.sqlite3",
         )
+        self.reminder_config_patches = (
+            patch.object(
+                scheduled_module,
+                "MARKETING_CONSENT_URL",
+                "https://example.test/marketing-consent",
+            ),
+            patch.object(
+                scheduled_storage_module,
+                "MARKETING_CONSENT_URL",
+                "https://example.test/marketing-consent",
+            ),
+        )
+        for config_patch in self.reminder_config_patches:
+            config_patch.start()
         await initialize_protocol_storage()
         await payment_storage.initialize_payment_storage()
         await initialize_scheduled_messages_storage()
@@ -51,6 +66,8 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
         self.base = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     async def asyncTearDown(self):
+        for config_patch in reversed(self.reminder_config_patches):
+            config_patch.stop()
         if self.previous_db_path is None:
             os.environ.pop("PROTOCOL_DB_PATH", None)
         else:
@@ -93,6 +110,49 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             order_id,
             f"payment-{order_id}",
         )
+
+    async def _order_with_status(
+        self,
+        user_id,
+        protocol_code,
+        order_id,
+        status,
+    ):
+        materials = (
+            {
+                code: [{"type": "text", "text": code, "entities": []}]
+                for code in INDIVIDUAL_PROTOCOL_CODES
+            }
+            if protocol_code == "all"
+            else {
+                protocol_code: [
+                    {"type": "text", "text": protocol_code, "entities": []}
+                ]
+            }
+        )
+        amount = 2500 if protocol_code == "all" else 1000
+        await payment_storage.create_order(
+            order_id=order_id,
+            user_id=user_id,
+            protocol_code=protocol_code,
+            amount_rub=amount,
+            materials=materials,
+            idempotency_key=f"key-{order_id}",
+            request_payload={},
+        )
+        if status == "succeeded":
+            await payment_storage.bind_provider_payment(
+                order_id,
+                f"payment-{order_id}",
+                "https://pay.example/confirmation",
+                "pending",
+            )
+            await payment_storage.mark_order_paid(
+                order_id,
+                f"payment-{order_id}",
+            )
+        else:
+            await payment_storage.update_order_status(order_id, status)
 
     async def test_schedule_uses_utc_delay_and_is_not_due_early(self):
         await self._allow()
@@ -269,12 +329,14 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_message.await_count, 1)
 
     async def test_processor_skips_without_marketing_consent(self):
+        await self._allow()
         job = await schedule_purchase_reminder(
             1001,
             "back",
             now=self.base,
             scheduled_at=self.base,
         )
+        await set_marketing_consent(1001, False)
         bot = SimpleNamespace(send_message=AsyncMock())
         with patch.object(
             scheduled_module.payment_service,
@@ -283,7 +345,7 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
         ):
             await ScheduledMessageProcessor(bot).process_due(self.base)
         bot.send_message.assert_not_awaited()
-        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "skipped")
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "canceled")
 
     async def test_processor_skips_purchased_or_unavailable_product(self):
         await self._allow()
@@ -300,7 +362,7 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             AsyncMock(return_value=True),
         ):
             await ScheduledMessageProcessor(bot).process_due(self.base)
-        self.assertEqual((await get_scheduled_message(purchased["id"]))["status"], "canceled")
+        self.assertEqual((await get_scheduled_message(purchased["id"]))["status"], "skipped")
 
         await set_marketing_consent(1001, True)
         unavailable = await schedule_purchase_reminder(
@@ -352,6 +414,440 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
         stored = await get_scheduled_message(job["id"])
         self.assertEqual(stored["status"], "pending")
         self.assertGreater(stored["scheduled_at"], self.base.isoformat())
+
+    async def test_pending_payment_is_reminded_after_ten_minutes_without_new_payment(self):
+        await self._allow()
+        await self._order_with_status(1001, "back", "pending-order", "pending")
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            order_id="pending-order",
+            now=self.base,
+            scheduled_at=self.base + timedelta(minutes=10),
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with (
+            patch.object(
+                scheduled_module.payment_service,
+                "has_access",
+                AsyncMock(return_value=False),
+            ),
+            patch.object(
+                scheduled_module.payment_service,
+                "refresh_order_status",
+                AsyncMock(return_value="pending"),
+            ) as refresh_order_status,
+            patch.object(
+                scheduled_module.payment_service,
+                "create_payment",
+                AsyncMock(),
+            ) as create_payment,
+        ):
+            await ScheduledMessageProcessor(bot).process_due(
+                self.base + timedelta(minutes=10)
+            )
+        bot.send_message.assert_awaited_once()
+        refresh_order_status.assert_awaited_once_with("pending-order")
+        create_payment.assert_not_awaited()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
+
+    async def test_canceled_payment_allows_reminder(self):
+        await self._allow()
+        await self._order_with_status(1001, "back", "canceled-order", "canceled")
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            order_id="canceled-order",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        bot.send_message.assert_awaited_once()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
+
+    async def test_succeeded_payment_prevents_reminder(self):
+        await self._allow()
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            order_id="succeeded-order",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        await self._order_with_status(1001, "back", "succeeded-order", "succeeded")
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        bot.send_message.assert_not_awaited()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "skipped")
+
+    async def test_waiting_creating_review_and_unknown_statuses_are_deferred(self):
+        for index, status in enumerate(
+            ("waiting_for_capture", "creating", "review", "unknown")
+        ):
+            user_id = 1100 + index
+            await self._allow(user_id)
+            order_id = f"deferred-{status}"
+            await self._order_with_status(user_id, "back", order_id, status)
+            job = await schedule_purchase_reminder(
+                user_id,
+                "back",
+                order_id=order_id,
+                now=self.base,
+                scheduled_at=self.base,
+            )
+            bot = SimpleNamespace(send_message=AsyncMock())
+            with patch.object(
+                scheduled_module.payment_service,
+                "has_access",
+                AsyncMock(return_value=False),
+            ):
+                await ScheduledMessageProcessor(bot).process_due(self.base)
+            bot.send_message.assert_not_awaited()
+            stored = await get_scheduled_message(job["id"])
+            self.assertEqual(stored["status"], "pending")
+            self.assertGreater(stored["scheduled_at"], self.base.isoformat())
+
+    async def test_unsupported_provider_status_and_yookassa_error_are_deferred(self):
+        for index, refresh_result in enumerate(("unsupported", RuntimeError("YooKassa unavailable"))):
+            user_id = 1200 + index
+            await self._allow(user_id)
+            order_id = f"provider-error-{index}"
+            await self._order_with_status(user_id, "back", order_id, "pending")
+            job = await schedule_purchase_reminder(
+                user_id,
+                "back",
+                order_id=order_id,
+                now=self.base,
+                scheduled_at=self.base,
+            )
+            bot = SimpleNamespace(send_message=AsyncMock())
+            refresh = AsyncMock(side_effect=refresh_result) if isinstance(refresh_result, Exception) else AsyncMock(return_value=refresh_result)
+            with (
+                patch.object(
+                    scheduled_module.payment_service,
+                    "has_access",
+                    AsyncMock(return_value=False),
+                ),
+                patch.object(
+                    scheduled_module.payment_service,
+                    "refresh_order_status",
+                    refresh,
+                ),
+                patch.object(
+                    scheduled_module.payment_service,
+                    "create_payment",
+                    AsyncMock(),
+                ) as create_payment,
+            ):
+                await ScheduledMessageProcessor(bot).process_due(self.base)
+            bot.send_message.assert_not_awaited()
+            create_payment.assert_not_awaited()
+            stored = await get_scheduled_message(job["id"])
+            self.assertEqual(stored["status"], "pending")
+            self.assertGreater(stored["scheduled_at"], self.base.isoformat())
+
+    async def test_related_waiting_bundle_defers_individual_reminder(self):
+        await self._allow()
+        await self._order_with_status(1001, "all", "bundle-waiting", "waiting_for_capture")
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        bot.send_message.assert_not_awaited()
+        stored = await get_scheduled_message(job["id"])
+        self.assertEqual(stored["status"], "pending")
+        self.assertGreater(stored["scheduled_at"], self.base.isoformat())
+
+    async def test_mixed_related_order_states_defer_reminder(self):
+        await self._allow()
+        await self._order_with_status(1001, "all", "bundle-canceled", "canceled")
+        await self._order_with_status(1001, "back", "back-waiting", "waiting_for_capture")
+        job = await schedule_purchase_reminder(
+            1001,
+            "all",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        bot.send_message.assert_not_awaited()
+        stored = await get_scheduled_message(job["id"])
+        self.assertEqual(stored["status"], "pending")
+        self.assertGreater(stored["scheduled_at"], self.base.isoformat())
+
+    async def test_individual_success_does_not_count_as_bundle_success(self):
+        await self._allow()
+        await self._order_with_status(1001, "back", "back-paid", "succeeded")
+        job = await schedule_purchase_reminder(
+            1001,
+            "all",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        bot.send_message.assert_awaited_once()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
+
+    async def test_unrelated_protocol_order_does_not_defer_reminder(self):
+        await self._allow()
+        await self._order_with_status(1001, "arms", "arms-waiting", "waiting_for_capture")
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        bot.send_message.assert_awaited_once()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
+
+    async def test_replacement_during_send_preserves_sent_fact_and_cooldown(self):
+        await self._allow()
+        first = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send_message(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=send_message))
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            processor_task = asyncio.create_task(
+                ScheduledMessageProcessor(bot).process_due(self.base)
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            replacement = await schedule_purchase_reminder(
+                1001,
+                "shoulders",
+                now=self.base,
+                scheduled_at=self.base,
+            )
+            self.assertEqual(
+                (await get_scheduled_message(first["id"]))["status"],
+                "canceled",
+            )
+            release.set()
+            await processor_task
+
+        self.assertEqual((await get_scheduled_message(first["id"]))["status"], "sent")
+        self.assertEqual((await get_scheduled_message(replacement["id"]))["status"], "canceled")
+        self.assertIsNone(
+            await schedule_purchase_reminder(
+                1001,
+                "arms",
+                now=self.base + timedelta(hours=23),
+                scheduled_at=self.base + timedelta(hours=23),
+            )
+        )
+
+    async def test_replacement_cannot_send_in_parallel_with_inflight_message(self):
+        await self._allow()
+        await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send_message(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=send_message))
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            first_task = asyncio.create_task(
+                ScheduledMessageProcessor(bot).process_due(self.base)
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            await schedule_purchase_reminder(
+                1001,
+                "shoulders",
+                now=self.base,
+                scheduled_at=self.base,
+            )
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+            self.assertEqual(bot.send_message.await_count, 1)
+            release.set()
+            await first_task
+
+    async def test_uncertain_telegram_result_blocks_retry_for_24_hours(self):
+        await self._allow()
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=TimeoutError("timeout")))
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        stored = await get_scheduled_message(job["id"])
+        self.assertEqual(stored["status"], "failed")
+        self.assertIsNotNone(stored["sent_at"])
+        self.assertIn("Delivery outcome is uncertain", stored["last_error"])
+        self.assertIsNone(
+            await schedule_purchase_reminder(
+                1001,
+                "shoulders",
+                now=self.base + timedelta(hours=23),
+                scheduled_at=self.base + timedelta(hours=23),
+            )
+        )
+
+    async def test_restart_after_send_uncertainty_preserves_cooldown(self):
+        await self._allow()
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        self.assertTrue(await claim_scheduled_message(job["id"], self.base))
+        self.assertEqual(
+            await recover_processing_scheduled_messages(
+                self.base + timedelta(minutes=6)
+            ),
+            1,
+        )
+        recovered = await get_scheduled_message(job["id"])
+        self.assertEqual(recovered["status"], "failed")
+        self.assertIsNotNone(recovered["sent_at"])
+        self.assertIsNone(
+            await schedule_purchase_reminder(
+                1001,
+                "shoulders",
+                now=self.base + timedelta(minutes=7),
+                scheduled_at=self.base + timedelta(minutes=17),
+            )
+        )
+
+    async def test_consent_is_checked_again_before_telegram_send(self):
+        await self._allow()
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with (
+            patch.object(
+                scheduled_module.payment_service,
+                "has_access",
+                AsyncMock(return_value=False),
+            ),
+            patch.object(
+                scheduled_module,
+                "get_marketing_consent",
+                AsyncMock(side_effect=(True, False)),
+            ),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        bot.send_message.assert_not_awaited()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "skipped")
+
+    async def test_disabled_or_unconfigured_reminders_do_not_send_existing_jobs(self):
+        await self._allow()
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with (
+            patch.object(scheduled_module, "PURCHASE_REMINDER_ENABLED", False),
+            patch.object(scheduled_module, "MARKETING_CONSENT_URL", ""),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+        bot.send_message.assert_not_awaited()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "pending")
+        with patch.object(scheduled_storage_module, "PURCHASE_REMINDER_ENABLED", False):
+            self.assertIsNone(
+                await schedule_purchase_reminder(
+                    1001,
+                    "shoulders",
+                    now=self.base,
+                    scheduled_at=self.base,
+                )
+            )
+
+    async def test_no_consent_or_empty_document_prevents_new_job(self):
+        self.assertIsNone(
+            await schedule_purchase_reminder(
+                1001,
+                "back",
+                now=self.base,
+                scheduled_at=self.base,
+            )
+        )
+        await self._allow()
+        with patch.object(scheduled_storage_module, "MARKETING_CONSENT_URL", ""):
+            self.assertIsNone(
+                await schedule_purchase_reminder(
+                    1001,
+                    "back",
+                    now=self.base,
+                    scheduled_at=self.base,
+                )
+            )
 
     async def test_failed_send_is_not_retried_automatically(self):
         await self._allow()

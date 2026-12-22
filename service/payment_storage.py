@@ -332,6 +332,34 @@ async def get_active_order(
     return await asyncio.to_thread(_with_connection, operation)
 
 
+async def get_related_orders(
+    user_id: int,
+    protocol_code: str,
+) -> list[dict]:
+    """Return orders which can overlap the requested protocol purchase."""
+    if protocol_code not in PROTOCOL_CODES:
+        raise ValueError("Unknown protocol")
+    related_codes = (
+        (*INDIVIDUAL_PROTOCOL_CODES, "all")
+        if protocol_code == "all"
+        else (protocol_code, "all")
+    )
+    placeholders = ",".join("?" for _ in related_codes)
+
+    def operation(connection):
+        rows = connection.execute(
+            f"""
+            SELECT * FROM payment_orders
+            WHERE user_id = ? AND protocol_code IN ({placeholders})
+            ORDER BY created_at DESC, order_id DESC
+            """,
+            (user_id, *related_codes),
+        ).fetchall()
+        return [_order_from_row(row) for row in rows]
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
 async def get_order_by_payment(payment_id: str) -> Optional[dict]:
     def operation(connection):
         row = connection.execute(

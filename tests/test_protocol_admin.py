@@ -1069,6 +1069,90 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             unavailable_message.answer.await_args.args[0],
         )
 
+    async def test_marketing_consent_link_and_button_follow_configuration(self):
+        await set_protocol_price("back", 1290)
+        await replace_protocol_materials(
+            "back",
+            [{"type": "text", "text": "back", "entities": []}],
+        )
+        consent_url = "https://example.test/marketing-consent?a=1&b=2"
+
+        enabled_message = fake_message()
+        with (
+            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
+            patch.object(user_handlers, "MARKETING_CONSENT_URL", consent_url),
+            patch.object(
+                user_handlers,
+                "get_marketing_consent_status",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            await select_protocol(
+                fake_callback("protocol_back", message=enabled_message)
+            )
+
+        enabled_text = enabled_message.answer.await_args.args[0]
+        self.assertIn(
+            'href="https://example.test/marketing-consent?a=1&amp;b=2"',
+            enabled_text,
+        )
+        self.assertIn("получение рекламных сообщений", enabled_text)
+        enabled_callbacks = [
+            button.callback_data
+            for row in enabled_message.answer.await_args.kwargs[
+                "reply_markup"
+            ].inline_keyboard
+            for button in row
+        ]
+        self.assertIn("marketing_consent:allow:back", enabled_callbacks)
+
+        disabled_message = fake_message()
+        with (
+            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", False),
+            patch.object(user_handlers, "MARKETING_CONSENT_URL", consent_url),
+        ):
+            await select_protocol(
+                fake_callback("protocol_back", message=disabled_message)
+            )
+
+        disabled_text = disabled_message.answer.await_args.args[0]
+        self.assertNotIn("получение рекламных сообщений", disabled_text)
+        disabled_callbacks = [
+            button.callback_data
+            for row in disabled_message.answer.await_args.kwargs[
+                "reply_markup"
+            ].inline_keyboard
+            for button in row
+        ]
+        self.assertNotIn("marketing_consent:allow:back", disabled_callbacks)
+
+    async def test_marketing_consent_text_is_not_shown_for_owned_product(self):
+        await set_protocol_price("back", 1290)
+        await replace_protocol_materials(
+            "back",
+            [{"type": "text", "text": "back", "entities": []}],
+        )
+        message = fake_message()
+        with (
+            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
+            patch.object(
+                user_handlers,
+                "MARKETING_CONSENT_URL",
+                "https://example.test/marketing-consent",
+            ),
+            patch.object(
+                user_handlers.payment_service,
+                "has_access",
+                AsyncMock(return_value=True),
+            ),
+        ):
+            await select_protocol(
+                fake_callback("protocol_back", message=message)
+            )
+        text = message.answer.await_args.args[0]
+        self.assertNotIn("получение рекламных сообщений", text)
+        self.assertNotIn("marketing_consent:allow:back", text)
+
     async def test_protocol_without_price_or_materials_has_no_pay_button(self):
         message = fake_message()
         callback = fake_callback("protocol_back", message=message)
