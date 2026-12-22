@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timedelta, timezone
 from html import escape
 
 from aiogram import F, Router, types
@@ -9,6 +10,13 @@ from config import (
     OFFER_URL,
     PERSONAL_DATA_CONSENT_URL,
     PRIVACY_POLICY_URL,
+    PURCHASE_REMINDER_COOLDOWN_HOURS,
+    PURCHASE_REMINDER_DELAY_MINUTES,
+    PURCHASE_REMINDER_ENABLED,
+)
+from handlers.handlers_texts import (
+    MARKETING_CONSENT_TEXT,
+    PRODUCT_DESCRIPTION_TEMPLATES,
 )
 from keyboards import (
     start_keyboard,
@@ -30,8 +38,14 @@ from service.protocol_storage import (
     PROTOCOL_NAMES,
     get_protocol,
     get_protocol_materials,
+    list_protocols,
 )
 from service.file_storage import load_file
+from service.scheduled_messages_storage import (
+    get_marketing_consent_status,
+    schedule_purchase_reminder,
+    set_marketing_consent,
+)
 from service.subscription import is_subscribed
 
 router = Router()
@@ -58,73 +72,73 @@ def _product_description(
     protocol_code: str,
     price_rub: int | None,
     group_titles: dict[str, str],
+    individual_prices: dict[str, int | None] | None = None,
 ) -> str:
-    price = (
-        format_protocol_price(price_rub)
-        if type(price_rub) is int and price_rub > 0
-        else "не установлена"
-    )
+    def format_amount(value: int | None) -> str:
+        if type(value) is int and value > 0:
+            return f"{value:,}".replace(",", " ") + " ₽"
+        return "не установлена"
 
     if protocol_code == "all":
-        lines = [
-            "<b>Полный комплект интенсивов</b>",
-            "",
-            "После успешной оплаты вы получите:",
-            "",
-            (
-                "• Тренировочный интенсив "
-                f"{PROTOCOL_NAMES['back']}."
-            ),
-            (
-                "• Тренировочный интенсив "
-                f"{PROTOCOL_NAMES['shoulders']}."
-            ),
-            (
-                "• Тренировочный интенсив "
-                f"{PROTOCOL_NAMES['arms']}."
-            ),
-            "• Файл с рекомендациями по питанию.",
-        ]
         configured_titles = [
-            group_titles[code]
+            escape(group_titles[code], quote=True)
             for code in INDIVIDUAL_PROTOCOL_CODES
-            if code in group_titles
+            if group_titles.get(code)
         ]
         if configured_titles:
             heading = (
-                "А также доступ ко всем трём закрытым группам:"
+                "🔒 Доступ ко всем трём закрытым группам:"
                 if len(configured_titles) == len(INDIVIDUAL_PROTOCOL_CODES)
-                else "А также доступ к закрытым группам:"
+                else "🔒 Доступ к закрытым группам:"
             )
-            lines.extend(
-                [
-                    "",
-                    heading,
-                    *(
-                        f"• {escape(title)}"
-                        for title in configured_titles
-                    ),
-                ]
+            group_section = (
+                f"{heading}\n\n"
+                + "\n".join(f"• {title}" for title in configured_titles)
+                + "\n\n"
             )
-        lines.extend(["", f"<b>Стоимость комплекта: {price}</b>"])
-        return "\n".join(lines)
+        else:
+            group_section = ""
 
-    protocol_name = PROTOCOL_NAMES[protocol_code]
-    lines = [
-        f"<b>{protocol_name}</b>",
-        "",
-        "После успешной оплаты вы получите:",
-        "",
-        f"• Файл с тренировочным интенсивом {protocol_name}.",
-        "• Файл с рекомендациями по питанию.",
-    ]
-    if protocol_code in group_titles:
-        lines.append(
-            "• Доступ к закрытой группе "
-            f"«{escape(group_titles[protocol_code])}»."
+        prices = individual_prices or {}
+        individual_values = [prices.get(code) for code in INDIVIDUAL_PROTOCOL_CODES]
+        all_individual_prices = all(
+            type(value) is int and value > 0
+            for value in individual_values
         )
-    lines.extend(["", f"<b>Стоимость: {price}</b>"])
-    return "\n".join(lines)
+        savings = (
+            sum(individual_values) - price_rub
+            if all_individual_prices
+            and type(price_rub) is int
+            and price_rub > 0
+            else None
+        )
+        if savings is not None and savings > 0:
+            ordinary_price = f"{sum(individual_values):,}".replace(",", " ")
+            savings_text = f"{savings:,}".replace(",", " ")
+            price_section = (
+                f"Обычная стоимость: <s>{ordinary_price} ₽</s>\n\n"
+                f"<b>💰 Стоимость комплекта: {format_amount(price_rub)}</b>\n\n"
+                f"<b>🔥 Твоя экономия: {savings_text} ₽</b>"
+            )
+        else:
+            price_section = (
+                f"<b>💰 Стоимость комплекта: {format_amount(price_rub)}</b>"
+            )
+        return PRODUCT_DESCRIPTION_TEMPLATES[protocol_code].format(
+            group_section=group_section,
+            price_section=price_section,
+        )
+
+    group_section = ""
+    if group_titles.get(protocol_code):
+        group_section = (
+            "🔒 Доступ к закрытой группе "
+            f"«{escape(group_titles[protocol_code], quote=True)}».\n\n"
+        )
+    return PRODUCT_DESCRIPTION_TEMPLATES[protocol_code].format(
+        group_section=group_section,
+        price=format_amount(price_rub),
+    )
 
 
 @router.message(F.text == "/start")
@@ -207,10 +221,18 @@ async def select_protocol(callback: types.CallbackQuery):
         and protocol["price_rub"] > 0
     )
     can_pay = price_available and materials_available and not owned
+    individual_prices = None
+    if protocol_code == "all":
+        individual_prices = {
+            item["code"]: item["price_rub"]
+            for item in await list_protocols()
+            if item["code"] in INDIVIDUAL_PROTOCOL_CODES
+        }
     description = _product_description(
         protocol_code,
         protocol["price_rub"],
         group_titles,
+        individual_prices,
     )
     if owned:
         description += (
@@ -226,8 +248,41 @@ async def select_protocol(callback: types.CallbackQuery):
             "\n\nПокупка пока недоступна: необходимые материалы ещё не "
             "загружены."
         )
+    marketing_consent = None
     if can_pay:
+        try:
+            marketing_consent = await get_marketing_consent_status(
+                callback.from_user.id,
+            )
+        except Exception:
+            logging.exception(
+                "Could not read marketing consent for user %s",
+                callback.from_user.id,
+            )
+            marketing_consent = False
+    if can_pay:
+        if marketing_consent is None:
+            description += "\n\n" + MARKETING_CONSENT_TEXT
         description += "\n\n" + purchase_agreement_text()
+
+    if can_pay:
+        if PURCHASE_REMINDER_ENABLED:
+            try:
+                await schedule_purchase_reminder(
+                    callback.from_user.id,
+                    protocol_code,
+                    scheduled_at=(
+                        datetime.now(timezone.utc)
+                        + timedelta(minutes=PURCHASE_REMINDER_DELAY_MINUTES)
+                    ),
+                    cooldown_hours=PURCHASE_REMINDER_COOLDOWN_HOURS,
+                )
+            except Exception:
+                logging.exception(
+                    "Could not schedule purchase reminder for user %s / %s",
+                    callback.from_user.id,
+                    protocol_code,
+                )
 
     await callback.message.answer(
         description,
@@ -237,8 +292,53 @@ async def select_protocol(callback: types.CallbackQuery):
             protocol_code,
             can_pay=can_pay,
             already_purchased=owned,
+            show_marketing_consent=(
+                can_pay and marketing_consent is None
+            ),
         ),
     )
+
+
+@router.callback_query(F.data.startswith("marketing_consent:allow:"))
+async def allow_marketing_reminders(callback: types.CallbackQuery):
+    protocol_code = callback.data.rsplit(":", 1)[-1]
+    if protocol_code not in (*INDIVIDUAL_PROTOCOL_CODES, "all"):
+        await callback.answer("Не удалось определить протокол.")
+        return
+
+    await set_marketing_consent(callback.from_user.id, True)
+    if PURCHASE_REMINDER_ENABLED:
+        try:
+            await schedule_purchase_reminder(
+                callback.from_user.id,
+                protocol_code,
+                scheduled_at=(
+                    datetime.now(timezone.utc)
+                    + timedelta(minutes=PURCHASE_REMINDER_DELAY_MINUTES)
+                ),
+                cooldown_hours=PURCHASE_REMINDER_COOLDOWN_HOURS,
+            )
+        except Exception:
+            logging.exception(
+                "Could not schedule opted-in purchase reminder for user %s / %s",
+                callback.from_user.id,
+                protocol_code,
+            )
+    await callback.answer("Напоминания включены.")
+
+
+@router.callback_query(F.data == "purchase_reminder:opt_out")
+async def opt_out_purchase_reminders(callback: types.CallbackQuery):
+    await set_marketing_consent(callback.from_user.id, False)
+    await callback.answer("Напоминания отключены.")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        logging.debug(
+            "Could not remove reminder keyboard for user %s",
+            callback.from_user.id,
+            exc_info=True,
+        )
 
 
 @router.callback_query(F.data == "protocol_menu")
@@ -312,6 +412,26 @@ async def start_protocol_payment(callback: types.CallbackQuery):
             ),
         )
         return
+
+    if PURCHASE_REMINDER_ENABLED:
+        try:
+            await schedule_purchase_reminder(
+                callback.from_user.id,
+                protocol_code,
+                order_id=order.get("order_id"),
+                scheduled_at=(
+                    datetime.now(timezone.utc)
+                    + timedelta(minutes=PURCHASE_REMINDER_DELAY_MINUTES)
+                ),
+                cooldown_hours=PURCHASE_REMINDER_COOLDOWN_HOURS,
+                force_reschedule=True,
+            )
+        except Exception:
+            logging.exception(
+                "Could not reschedule purchase reminder for user %s / %s",
+                callback.from_user.id,
+                protocol_code,
+            )
 
     confirmation_url = order.get("confirmation_url")
     if not confirmation_url:

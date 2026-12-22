@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, call, patch
 
 from aiogram.types import MessageEntity
 
+from config import OFFER_URL, PERSONAL_DATA_CONSENT_URL, PRIVACY_POLICY_URL
 import service.group_access as group_access
 import handlers.admin as admin_handlers
 import handlers.user as user_handlers
@@ -783,9 +784,14 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             await select_protocol(callback)
             callback.answer.assert_awaited_once_with()
             message.answer.assert_awaited_once()
-            self.assertIn(
-                "После успешной оплаты вы получите:",
-                message.answer.await_args.args[0],
+            self.assertTrue(
+                any(
+                    marker in message.answer.await_args.args[0]
+                    for marker in (
+                        "<b>Что входит:</b>",
+                        "<b>В комплект входят:</b>",
+                    )
+                )
             )
             self.assertEqual(
                 message.answer.await_args.kwargs["parse_mode"],
@@ -834,48 +840,12 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                     )
                 await set_protocol_price("all", 3490)
 
-                expected = {
-                    "back": (
-                        "<b>BACK PROTOCOL</b>\n\n"
-                        "После успешной оплаты вы получите:\n\n"
-                        "• Файл с тренировочным интенсивом BACK PROTOCOL.\n"
-                        "• Файл с рекомендациями по питанию.\n"
-                        "• Доступ к закрытой группе "
-                        "«Back &lt;Members&gt; &amp; Friends».\n\n"
-                        "<b>Стоимость: 1 590 ₽</b>"
-                    ),
-                    "shoulders": (
-                        "<b>DELTS PROTOCOL</b>\n\n"
-                        "После успешной оплаты вы получите:\n\n"
-                        "• Файл с тренировочным интенсивом DELTS PROTOCOL.\n"
-                        "• Файл с рекомендациями по питанию.\n"
-                        "• Доступ к закрытой группе «Delts Club».\n\n"
-                        "<b>Стоимость: 1 590 ₽</b>"
-                    ),
-                    "arms": (
-                        "<b>ARMS PROTOCOL</b>\n\n"
-                        "После успешной оплаты вы получите:\n\n"
-                        "• Файл с тренировочным интенсивом ARMS PROTOCOL.\n"
-                        "• Файл с рекомендациями по питанию.\n"
-                        "• Доступ к закрытой группе «Arms Club».\n\n"
-                        "<b>Стоимость: 1 590 ₽</b>"
-                    ),
-                    "all": (
-                        "<b>Полный комплект интенсивов</b>\n\n"
-                        "После успешной оплаты вы получите:\n\n"
-                        "• Тренировочный интенсив BACK PROTOCOL.\n"
-                        "• Тренировочный интенсив DELTS PROTOCOL.\n"
-                        "• Тренировочный интенсив ARMS PROTOCOL.\n"
-                        "• Файл с рекомендациями по питанию.\n\n"
-                        "А также доступ ко всем трём закрытым группам:\n"
-                        "• Back &lt;Members&gt; &amp; Friends\n"
-                        "• Delts Club\n"
-                        "• Arms Club\n\n"
-                        "<b>Стоимость комплекта: 3 490 ₽</b>"
-                    ),
+                expected_titles = {
+                    "back": "<b>🔙 BACK PROTOCOL</b>",
+                    "shoulders": "<b>🔥 DELTS PROTOCOL</b>",
+                    "arms": "<b>💪 ARMS PROTOCOL</b>",
+                    "all": "<b>💎 ПОЛНЫЙ КОМПЛЕКТ ПРОТОКОЛОВ</b>",
                 }
-                for code in expected:
-                    expected[code] += "\n\n" + user_handlers.purchase_agreement_text()
                 for code in ("back", "shoulders", "arms", "all"):
                     message = fake_message()
                     callback = fake_callback(
@@ -884,9 +854,13 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                         bot=bot,
                     )
                     await select_protocol(callback)
-                    self.assertEqual(
-                        message.answer.await_args.args[0],
-                        expected[code],
+                    description = message.answer.await_args.args[0]
+                    self.assertIn(expected_titles[code], description)
+                    self.assertIn("1 590 ₽" if code != "all" else "3 490 ₽", description)
+                    self.assertIn("публичной оферты", description)
+                    self.assertIn(
+                        f'href="{OFFER_URL}"',
+                        description,
                     )
                     self.assertEqual(
                         message.answer.await_args.kwargs["parse_mode"],
@@ -897,6 +871,9 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                             "link_preview_options"
                         ].is_disabled
                     )
+
+                self.assertIn("4 770 ₽", description)
+                self.assertIn("1 280 ₽", description)
 
                 bot.get_chat.assert_has_awaits(
                     [
@@ -930,12 +907,48 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             await select_protocol(bundle_callback)
 
         description = message.answer.await_args.args[0]
-        self.assertIn("<b>BACK PROTOCOL</b>", description)
+        self.assertIn("<b>🔙 BACK PROTOCOL</b>", description)
         self.assertNotIn("закрытой группе", description)
         self.assertNotIn(
             "А также доступ к закрытым группам",
             bundle_message.answer.await_args.args[0],
         )
+
+    async def test_bundle_card_omits_fake_savings(self):
+        for code in ("back", "shoulders", "arms"):
+            await set_protocol_price(code, 1000)
+            await replace_protocol_materials(
+                code,
+                [{"type": "text", "text": code, "entities": []}],
+            )
+
+        await set_protocol_price("all", 3000)
+        no_savings_message = fake_message()
+        await select_protocol(
+            fake_callback("protocol_all", message=no_savings_message)
+        )
+        no_savings_text = no_savings_message.answer.await_args.args[0]
+        self.assertNotIn("Обычная стоимость", no_savings_text)
+        self.assertNotIn("Твоя экономия", no_savings_text)
+
+        await set_protocol_price("all", 3500)
+        expensive_bundle_message = fake_message()
+        await select_protocol(
+            fake_callback("protocol_all", message=expensive_bundle_message)
+        )
+        expensive_bundle_text = expensive_bundle_message.answer.await_args.args[0]
+        self.assertNotIn("Обычная стоимость", expensive_bundle_text)
+        self.assertNotIn("Твоя экономия", expensive_bundle_text)
+
+        await set_protocol_price("shoulders", None)
+        await set_protocol_price("all", 2500)
+        missing_price_message = fake_message()
+        await select_protocol(
+            fake_callback("protocol_all", message=missing_price_message)
+        )
+        missing_price_text = missing_price_message.answer.await_args.args[0]
+        self.assertNotIn("Обычная стоимость", missing_price_text)
+        self.assertNotIn("Твоя экономия", missing_price_text)
 
     async def test_payment_callback_uses_provider_confirmation_url(self):
         message = fake_message()
@@ -988,7 +1001,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             message.answer.await_args.args[0],
         )
         self.assertIn(
-            'href="https://drive.google.com/file/d/1irQdEarHiiawfihKLrKiUYQ5F3oBGLM0/view"',
+            f'href="{OFFER_URL}"',
             message.answer.await_args.args[0],
         )
         self.assertEqual(
@@ -1022,11 +1035,15 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         available_text = available_message.answer.await_args.args[0]
         self.assertIn("Нажимая кнопку «Оплатить»", available_text)
         self.assertIn(
-            'href="https://drive.google.com/file/d/1irQdEarHiiawfihKLrKiUYQ5F3oBGLM0/view"',
+            f'href="{OFFER_URL}"',
             available_text,
         )
         self.assertIn(
-            'href="https://drive.google.com/file/d/19mj5_JjmIOpHbg1jXzdD7g31HSYMEDz4/view"',
+            f'href="{PERSONAL_DATA_CONSENT_URL}"',
+            available_text,
+        )
+        self.assertIn(
+            f'href="{PRIVACY_POLICY_URL}"',
             available_text,
         )
 

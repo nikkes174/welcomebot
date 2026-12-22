@@ -2,6 +2,7 @@ from typing import Optional
 
 from aiogram.types import InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from config import CONTACT_URL
 from service.protocol_storage import PROTOCOL_NAMES, list_protocols
 
 
@@ -36,7 +37,7 @@ def start_keyboard():
     kb.add(
         InlineKeyboardButton(
             text="Связаться лично",
-            url="https://t.me/pavlovfits",
+            url=CONTACT_URL,
             icon_custom_emoji_id="5244940072473599757"
         )
     )
@@ -116,6 +117,7 @@ def protocol_detail_keyboard(
     *,
     can_pay: bool,
     already_purchased: bool = False,
+    show_marketing_consent: bool = False,
 ):
     kb = InlineKeyboardBuilder()
     if already_purchased:
@@ -134,10 +136,44 @@ def protocol_detail_keyboard(
                 icon_custom_emoji_id="5242609103527746759",
             )
         )
+    if show_marketing_consent:
+        kb.add(
+            InlineKeyboardButton(
+                text="🔔 Разрешить напоминания",
+                callback_data=f"marketing_consent:allow:{protocol_code}",
+            )
+        )
     kb.add(
         InlineKeyboardButton(
             text="◀️ Назад",
             callback_data="protocol_menu",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def purchase_reminder_keyboard(protocol_code: str):
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="Приобрести протокол",
+            callback_data=f"protocol_{protocol_code}",
+            style="success",
+            icon_custom_emoji_id="5242722640988219255",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="Связаться лично",
+            url=CONTACT_URL,
+            icon_custom_emoji_id="5244940072473599757",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="Не присылать напоминания",
+            callback_data="purchase_reminder:opt_out",
         )
     )
     kb.adjust(1)

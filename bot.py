@@ -17,6 +17,7 @@ from service.file_storage import migrate_legacy_storage
 from service.group_access import check_group_permissions
 from service.protocol_storage import initialize_protocol_storage
 from service.payment import payment_service
+from service.scheduled_messages import scheduled_message_processor
 
 logging.basicConfig(
     level=logging.INFO,
@@ -65,6 +66,10 @@ async def main():
     await on_startup(bot, ADMINS)
     await check_group_permissions(bot, me.id)
     await payment_service.start(bot)
+    try:
+        await scheduled_message_processor.start(bot)
+    except Exception:
+        logging.exception("Could not start purchase reminder processor")
 
     try:
         allowed_updates = set(dp.resolve_used_update_types())
@@ -74,6 +79,7 @@ async def main():
             allowed_updates=sorted(allowed_updates),
         )
     finally:
+        await scheduled_message_processor.stop()
         await payment_service.stop()
         await cancel_admin_background_tasks()
         await bot.session.close()

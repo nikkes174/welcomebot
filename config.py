@@ -42,6 +42,13 @@ PERSONAL_DATA_CONSENT_URL = "https://drive.google.com/file/d/19mj5_JjmIOpHbg1jXz
 # Политика обработки персональных данных
 PRIVACY_POLICY_URL = "https://drive.google.com/file/d/19mj5_JjmIOpHbg1jXzdD7g31HSYMEDz4/view"
 
+PURCHASE_REMINDER_ENABLED = True
+PURCHASE_REMINDER_DELAY_MINUTES = 10
+PURCHASE_REMINDER_COOLDOWN_HOURS = 24
+PURCHASE_REMINDER_CHECK_INTERVAL_SECONDS = 15
+
+CONTACT_URL = "https://t.me/pavlovfits"
+
 
 def _optional_group_id(variable_name: str) -> Optional[int]:
     value = os.getenv(variable_name, "").strip()

@@ -26,6 +26,9 @@ from service.protocol_storage import (
     get_protocol_materials,
     persist_material_file_identities,
 )
+from service.scheduled_messages_storage import (
+    cancel_purchase_reminders_after_purchase,
+)
 
 
 ACTIVE_PROVIDER_STATUSES = ("pending", "waiting_for_capture")
@@ -87,6 +90,15 @@ class PaymentService:
             user_id,
             protocol_code,
         )
+
+    async def refresh_order_status(self, order_id: str) -> str:
+        """Refresh an existing order without creating a new payment."""
+        order = await payment_storage.get_order(order_id)
+        if order is None:
+            return "unknown"
+        if order["status"] in ("succeeded", "canceled"):
+            return order["status"]
+        return await self._check_order_once(order)
 
     async def _material_snapshot(
         self,
@@ -606,6 +618,16 @@ class PaymentService:
                 payment_id,
                 delivery_materials_snapshot=delivery_materials,
             )
+            try:
+                await cancel_purchase_reminders_after_purchase(
+                    order["user_id"],
+                    order["protocol_code"],
+                )
+            except Exception:
+                logging.exception(
+                    "Could not cancel purchase reminders for paid order %s",
+                    order["order_id"],
+                )
             if delivery is not None:
                 self._start_delivery(delivery)
             return "succeeded"
