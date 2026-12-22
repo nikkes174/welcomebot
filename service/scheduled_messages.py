@@ -10,7 +10,6 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
 from config import (
-    MARKETING_CONSENT_URL,
     PURCHASE_REMINDER_CHECK_INTERVAL_SECONDS,
     PURCHASE_REMINDER_ENABLED,
 )
@@ -46,12 +45,6 @@ logger = logging.getLogger(__name__)
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _marketing_consent_is_configured() -> bool:
-    return isinstance(MARKETING_CONSENT_URL, str) and bool(
-        MARKETING_CONSENT_URL.strip()
-    )
 
 
 class ScheduledMessageProcessor:
@@ -101,8 +94,6 @@ class ScheduledMessageProcessor:
 
     async def process_due(self, now: Optional[datetime] = None) -> None:
         if not PURCHASE_REMINDER_ENABLED or self.bot is None:
-            return
-        if not _marketing_consent_is_configured():
             return
 
         current = now or _utc_now()

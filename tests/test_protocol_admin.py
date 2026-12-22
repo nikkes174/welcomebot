@@ -21,6 +21,10 @@ from keyboards import (
     protocols_keyboard,
     start_keyboard,
 )
+from service.scheduled_messages_storage import (
+    get_marketing_consent_status,
+    set_marketing_consent,
+)
 from service.protocol_materials import extract_material
 from service.protocol_storage import (
     PROTOCOL_NAMES,
@@ -783,10 +787,10 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             callback = fake_callback(protocol_code, message=message)
             await select_protocol(callback)
             callback.answer.assert_awaited_once_with()
-            message.answer.assert_awaited_once()
+            self.assertEqual(message.answer.await_count, 2)
             self.assertTrue(
                 any(
-                    marker in message.answer.await_args.args[0]
+                    marker in message.answer.await_args_list[0].args[0]
                     for marker in (
                         "<b>Что входит:</b>",
                         "<b>В комплект входят:</b>",
@@ -794,12 +798,12 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
             self.assertEqual(
-                message.answer.await_args.kwargs["parse_mode"],
+                message.answer.await_args_list[0].kwargs["parse_mode"],
                 "HTML",
             )
             buttons = [
                 button
-                for row in message.answer.await_args.kwargs[
+                for row in message.answer.await_args_list[0].kwargs[
                     "reply_markup"
                 ].inline_keyboard
                 for button in row
@@ -854,7 +858,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                         bot=bot,
                     )
                     await select_protocol(callback)
-                    description = message.answer.await_args.args[0]
+                    description = message.answer.await_args_list[0].args[0]
                     self.assertIn(expected_titles[code], description)
                     self.assertIn("1 590 ₽" if code != "all" else "3 490 ₽", description)
                     self.assertIn("публичной оферты", description)
@@ -863,11 +867,11 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                         description,
                     )
                     self.assertEqual(
-                        message.answer.await_args.kwargs["parse_mode"],
+                        message.answer.await_args_list[0].kwargs["parse_mode"],
                         "HTML",
                     )
                     self.assertTrue(
-                        message.answer.await_args.kwargs[
+                        message.answer.await_args_list[0].kwargs[
                             "link_preview_options"
                         ].is_disabled
                     )
@@ -906,12 +910,12 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             await select_protocol(bundle_callback)
 
-        description = message.answer.await_args.args[0]
+        description = message.answer.await_args_list[0].args[0]
         self.assertIn("<b>🔙 BACK PROTOCOL</b>", description)
         self.assertNotIn("закрытой группе", description)
         self.assertNotIn(
             "А также доступ к закрытым группам",
-            bundle_message.answer.await_args.args[0],
+            bundle_message.answer.await_args_list[0].args[0],
         )
 
     async def test_bundle_card_omits_fake_savings(self):
@@ -927,7 +931,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         await select_protocol(
             fake_callback("protocol_all", message=no_savings_message)
         )
-        no_savings_text = no_savings_message.answer.await_args.args[0]
+        no_savings_text = no_savings_message.answer.await_args_list[0].args[0]
         self.assertNotIn("Обычная стоимость", no_savings_text)
         self.assertNotIn("Твоя экономия", no_savings_text)
 
@@ -936,7 +940,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         await select_protocol(
             fake_callback("protocol_all", message=expensive_bundle_message)
         )
-        expensive_bundle_text = expensive_bundle_message.answer.await_args.args[0]
+        expensive_bundle_text = expensive_bundle_message.answer.await_args_list[0].args[0]
         self.assertNotIn("Обычная стоимость", expensive_bundle_text)
         self.assertNotIn("Твоя экономия", expensive_bundle_text)
 
@@ -946,7 +950,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         await select_protocol(
             fake_callback("protocol_all", message=missing_price_message)
         )
-        missing_price_text = missing_price_message.answer.await_args.args[0]
+        missing_price_text = missing_price_message.answer.await_args_list[0].args[0]
         self.assertNotIn("Обычная стоимость", missing_price_text)
         self.assertNotIn("Твоя экономия", missing_price_text)
 
@@ -1013,6 +1017,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 "link_preview_options"
             ].is_disabled
         )
+        self.assertIsNone(await get_marketing_consent_status(1001))
 
     async def test_purchase_agreement_is_shown_only_when_purchase_is_available(
         self,
@@ -1032,7 +1037,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             await select_protocol(
                 fake_callback("protocol_back", message=available_message)
             )
-        available_text = available_message.answer.await_args.args[0]
+        available_text = available_message.answer.await_args_list[0].args[0]
         self.assertIn("Нажимая кнопку «Оплатить»", available_text)
         self.assertIn(
             f'href="{OFFER_URL}"',
@@ -1069,89 +1074,159 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             unavailable_message.answer.await_args.args[0],
         )
 
-    async def test_marketing_consent_link_and_button_follow_configuration(self):
-        await set_protocol_price("back", 1290)
-        await replace_protocol_materials(
-            "back",
-            [{"type": "text", "text": "back", "entities": []}],
-        )
-        consent_url = "https://example.test/marketing-consent?a=1&b=2"
+    async def test_all_product_cards_keep_legal_links_and_separate_consent_prompt(
+        self,
+    ):
+        product_codes = ("back", "shoulders", "arms", "all")
+        for code in product_codes:
+            await set_protocol_price(code, 2500 if code == "all" else 1000)
+        for code in ("back", "shoulders", "arms"):
+            await replace_protocol_materials(
+                code,
+                [{"type": "text", "text": code, "entities": []}],
+            )
 
-        enabled_message = fake_message()
+        messages = {}
         with (
             patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
-            patch.object(user_handlers, "MARKETING_CONSENT_URL", consent_url),
             patch.object(
                 user_handlers,
                 "get_marketing_consent_status",
                 AsyncMock(return_value=None),
             ),
         ):
-            await select_protocol(
-                fake_callback("protocol_back", message=enabled_message)
+            for code in product_codes:
+                message = fake_message()
+                await select_protocol(
+                    fake_callback(f"protocol_{code}", message=message)
+                )
+                messages[code] = message
+
+        for code, message in messages.items():
+            self.assertEqual(message.answer.await_count, 2)
+            card_text = message.answer.await_args_list[0].args[0]
+            self.assertNotIn(
+                "Разрешить присылать редкие напоминания",
+                card_text,
+            )
+            self.assertNotIn(
+                "Ознакомиться с согласием на получение рекламных сообщений",
+                card_text,
+            )
+            self.assertNotIn(
+                "Хочешь получать напоминания",
+                card_text,
+            )
+            self.assertEqual(card_text.count("<a href="), 3)
+            self.assertIn(f'href="{OFFER_URL}"', card_text)
+            self.assertIn(
+                f'href="{PERSONAL_DATA_CONSENT_URL}"',
+                card_text,
+            )
+            self.assertIn(
+                f'href="{PRIVACY_POLICY_URL}"',
+                card_text,
+            )
+            card_buttons = [
+                button
+                for row in message.answer.await_args_list[0].kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ]
+            self.assertEqual(
+                [button.text for button in card_buttons],
+                ["Оплатить", "◀️ Назад"],
+            )
+            self.assertEqual(
+                [button.callback_data for button in card_buttons],
+                [f"protocol_pay:{code}", "protocol_menu"],
             )
 
-        enabled_text = enabled_message.answer.await_args.args[0]
-        self.assertIn(
-            'href="https://example.test/marketing-consent?a=1&amp;b=2"',
-            enabled_text,
+            consent_text = message.answer.await_args_list[1].args[0]
+            self.assertEqual(
+                consent_text,
+                "Хочешь получать напоминания о незавершённых покупках "
+                "и предложениях?",
+            )
+            consent_buttons = [
+                button
+                for row in message.answer.await_args_list[1].kwargs[
+                    "reply_markup"
+                ].inline_keyboard
+                for button in row
+            ]
+            self.assertEqual(
+                [button.text for button in consent_buttons],
+                ["Разрешить напоминания", "Нет, спасибо"],
+            )
+            self.assertEqual(
+                [button.callback_data for button in consent_buttons],
+                [
+                    f"marketing_consent:allow:{code}",
+                    "purchase_reminder:decline",
+                ],
+            )
+            self.assertTrue(all(button.url is None for button in consent_buttons))
+
+    async def test_reminder_consent_is_not_requested_after_a_decision(self):
+        await set_protocol_price("back", 1290)
+        await replace_protocol_materials(
+            "back",
+            [{"type": "text", "text": "back", "entities": []}],
         )
-        self.assertIn("получение рекламных сообщений", enabled_text)
-        enabled_callbacks = [
-            button.callback_data
-            for row in enabled_message.answer.await_args.kwargs[
-                "reply_markup"
-            ].inline_keyboard
-            for button in row
-        ]
-        self.assertIn("marketing_consent:allow:back", enabled_callbacks)
+        await set_marketing_consent(1001, True)
+        await set_marketing_consent(1002, False)
 
-        disabled_message = fake_message()
-        with (
-            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", False),
-            patch.object(user_handlers, "MARKETING_CONSENT_URL", consent_url),
-        ):
-            await select_protocol(
-                fake_callback("protocol_back", message=disabled_message)
-            )
+        with patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True):
+            for user_id in (1001, 1002):
+                message = fake_message(user_id=user_id)
+                await select_protocol(
+                    fake_callback(
+                        "protocol_back",
+                        user_id=user_id,
+                        message=message,
+                    )
+                )
+                self.assertEqual(message.answer.await_count, 1)
 
-        disabled_text = disabled_message.answer.await_args.args[0]
-        self.assertNotIn("получение рекламных сообщений", disabled_text)
-        disabled_callbacks = [
-            button.callback_data
-            for row in disabled_message.answer.await_args.kwargs[
-                "reply_markup"
-            ].inline_keyboard
-            for button in row
-        ]
-        self.assertNotIn("marketing_consent:allow:back", disabled_callbacks)
-
-    async def test_marketing_consent_text_is_not_shown_for_owned_product(self):
+    async def test_disabled_reminders_do_not_show_consent_prompt(self):
         await set_protocol_price("back", 1290)
         await replace_protocol_materials(
             "back",
             [{"type": "text", "text": "back", "entities": []}],
         )
         message = fake_message()
-        with (
-            patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True),
-            patch.object(
-                user_handlers,
-                "MARKETING_CONSENT_URL",
-                "https://example.test/marketing-consent",
-            ),
-            patch.object(
-                user_handlers.payment_service,
-                "has_access",
-                AsyncMock(return_value=True),
-            ),
-        ):
+        with patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", False):
             await select_protocol(
                 fake_callback("protocol_back", message=message)
             )
-        text = message.answer.await_args.args[0]
-        self.assertNotIn("получение рекламных сообщений", text)
-        self.assertNotIn("marketing_consent:allow:back", text)
+        self.assertEqual(message.answer.await_count, 1)
+
+    async def test_reminder_consent_actions_persist_allow_and_decline(self):
+        allow_message = fake_message()
+        allow_callback = fake_callback(
+            "marketing_consent:allow:back",
+            message=allow_message,
+        )
+        with patch.object(user_handlers, "PURCHASE_REMINDER_ENABLED", True):
+            await user_handlers.allow_marketing_reminders(allow_callback)
+        self.assertTrue(await get_marketing_consent_status(1001))
+        allow_message.edit_reply_markup.assert_awaited_once_with(
+            reply_markup=None
+        )
+
+        decline_message = fake_message(user_id=1002)
+        decline_callback = fake_callback(
+            "purchase_reminder:decline",
+            user_id=1002,
+            message=decline_message,
+        )
+        await user_handlers.opt_out_purchase_reminders(decline_callback)
+        self.assertFalse(await get_marketing_consent_status(1002))
+        decline_callback.answer.assert_awaited_once_with(
+            "Хорошо, не буду присылать напоминания."
+        )
 
     async def test_protocol_without_price_or_materials_has_no_pay_button(self):
         message = fake_message()

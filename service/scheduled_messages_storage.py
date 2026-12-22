@@ -8,7 +8,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from config import (
-    MARKETING_CONSENT_URL,
     PROTOCOL_DB_PATH,
     PURCHASE_REMINDER_ENABLED,
 )
@@ -45,12 +44,6 @@ def _as_utc(value: Optional[datetime]) -> datetime:
 
 def _timestamp(value: Optional[datetime] = None) -> str:
     return _as_utc(value).isoformat()
-
-
-def _marketing_consent_is_configured() -> bool:
-    return isinstance(MARKETING_CONSENT_URL, str) and bool(
-        MARKETING_CONSENT_URL.strip()
-    )
 
 
 def _database_schema(connection: sqlite3.Connection) -> None:
@@ -239,7 +232,7 @@ async def schedule_purchase_reminder(
         raise ValueError("Unknown protocol")
     if cooldown_hours < 0:
         raise ValueError("Cooldown cannot be negative")
-    if not PURCHASE_REMINDER_ENABLED or not _marketing_consent_is_configured():
+    if not PURCHASE_REMINDER_ENABLED:
         return None
 
     current = _as_utc(now)

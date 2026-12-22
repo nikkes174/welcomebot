@@ -7,7 +7,6 @@ from aiogram.types import LinkPreviewOptions
 
 from config import (
     CHANNEL_LINK,
-    MARKETING_CONSENT_URL,
     OFFER_URL,
     PERSONAL_DATA_CONSENT_URL,
     PRIVACY_POLICY_URL,
@@ -16,7 +15,7 @@ from config import (
     PURCHASE_REMINDER_ENABLED,
 )
 from handlers.handlers_texts import (
-    MARKETING_CONSENT_TEXT,
+    PURCHASE_REMINDER_CONSENT_TEXT,
     PRODUCT_DESCRIPTION_TEMPLATES,
 )
 from keyboards import (
@@ -25,6 +24,7 @@ from keyboards import (
     protocols_keyboard,
     format_protocol_price,
     protocol_detail_keyboard,
+    purchase_reminder_consent_keyboard,
     payment_confirmation_keyboard,
 )
 from service.group_access import get_configured_group_titles
@@ -50,12 +50,6 @@ from service.scheduled_messages_storage import (
 from service.subscription import is_subscribed
 
 router = Router()
-
-
-def _marketing_consent_is_configured() -> bool:
-    return isinstance(MARKETING_CONSENT_URL, str) and bool(
-        MARKETING_CONSENT_URL.strip()
-    )
 
 
 def _purchase_agreement_text(button_label: str) -> str:
@@ -255,32 +249,22 @@ async def select_protocol(callback: types.CallbackQuery):
             "\n\nПокупка пока недоступна: необходимые материалы ещё не "
             "загружены."
         )
-    marketing_consent = None
-    consent_document_available = (
-        PURCHASE_REMINDER_ENABLED and _marketing_consent_is_configured()
-    )
-    if can_pay and consent_document_available:
+    reminder_consent = None
+    if can_pay and PURCHASE_REMINDER_ENABLED:
         try:
-            marketing_consent = await get_marketing_consent_status(
+            reminder_consent = await get_marketing_consent_status(
                 callback.from_user.id,
             )
         except Exception:
             logging.exception(
-                "Could not read marketing consent for user %s",
+                "Could not read purchase-reminder consent for user %s",
                 callback.from_user.id,
             )
-            marketing_consent = False
+            reminder_consent = False
     if can_pay:
-        if marketing_consent is None and consent_document_available:
-            description += "\n\n" + MARKETING_CONSENT_TEXT.format(
-                marketing_consent_url=escape(
-                    MARKETING_CONSENT_URL,
-                    quote=True,
-                ),
-            )
         description += "\n\n" + purchase_agreement_text()
 
-    if can_pay and consent_document_available and marketing_consent is True:
+    if can_pay and PURCHASE_REMINDER_ENABLED and reminder_consent is True:
         try:
             await schedule_purchase_reminder(
                 callback.from_user.id,
@@ -306,13 +290,18 @@ async def select_protocol(callback: types.CallbackQuery):
             protocol_code,
             can_pay=can_pay,
             already_purchased=owned,
-            show_marketing_consent=(
-                can_pay
-                and consent_document_available
-                and marketing_consent is None
-            ),
         ),
     )
+
+    if (
+        can_pay
+        and PURCHASE_REMINDER_ENABLED
+        and reminder_consent is None
+    ):
+        await callback.message.answer(
+            PURCHASE_REMINDER_CONSENT_TEXT,
+            reply_markup=purchase_reminder_consent_keyboard(protocol_code),
+        )
 
 
 @router.callback_query(F.data.startswith("marketing_consent:allow:"))
@@ -322,7 +311,7 @@ async def allow_marketing_reminders(callback: types.CallbackQuery):
         await callback.answer("Не удалось определить протокол.")
         return
 
-    if not PURCHASE_REMINDER_ENABLED or not _marketing_consent_is_configured():
+    if not PURCHASE_REMINDER_ENABLED:
         await callback.answer("Напоминания сейчас недоступны.")
         return
 
@@ -344,12 +333,31 @@ async def allow_marketing_reminders(callback: types.CallbackQuery):
             protocol_code,
         )
     await callback.answer("Напоминания включены.")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        logging.debug(
+            "Could not remove reminder-consent keyboard for user %s",
+            callback.from_user.id,
+            exc_info=True,
+        )
 
 
-@router.callback_query(F.data == "purchase_reminder:opt_out")
+@router.callback_query(
+    F.data.in_(
+        {
+            "purchase_reminder:opt_out",
+            "purchase_reminder:decline",
+        }
+    )
+)
 async def opt_out_purchase_reminders(callback: types.CallbackQuery):
     await set_marketing_consent(callback.from_user.id, False)
-    await callback.answer("Напоминания отключены.")
+    await callback.answer(
+        "Хорошо, не буду присылать напоминания."
+        if callback.data == "purchase_reminder:decline"
+        else "Напоминания отключены."
+    )
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -433,14 +441,14 @@ async def start_protocol_payment(callback: types.CallbackQuery):
         return
 
     reminder_consent = False
-    if PURCHASE_REMINDER_ENABLED and _marketing_consent_is_configured():
+    if PURCHASE_REMINDER_ENABLED:
         try:
             reminder_consent = await get_marketing_consent_status(
                 callback.from_user.id,
             ) is True
         except Exception:
             logging.exception(
-                "Could not read marketing consent before payment reminder "
+                "Could not read purchase-reminder consent before payment "
                 "rescheduling for user %s",
                 callback.from_user.id,
             )

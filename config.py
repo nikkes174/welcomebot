@@ -47,10 +47,6 @@ PURCHASE_REMINDER_DELAY_MINUTES = 10
 PURCHASE_REMINDER_COOLDOWN_HOURS = 24
 PURCHASE_REMINDER_CHECK_INTERVAL_SECONDS = 15
 
-# Согласие на получение рекламных сообщений. Пустое значение отключает
-# предложение и отправку напоминаний до настройки документа.
-MARKETING_CONSENT_URL = ""
-
 CONTACT_URL = "https://t.me/pavlovfits"
 
 

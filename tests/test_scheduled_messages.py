@@ -39,20 +39,6 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             self.temp_dir.name,
             "protocols.sqlite3",
         )
-        self.reminder_config_patches = (
-            patch.object(
-                scheduled_module,
-                "MARKETING_CONSENT_URL",
-                "https://example.test/marketing-consent",
-            ),
-            patch.object(
-                scheduled_storage_module,
-                "MARKETING_CONSENT_URL",
-                "https://example.test/marketing-consent",
-            ),
-        )
-        for config_patch in self.reminder_config_patches:
-            config_patch.start()
         await initialize_protocol_storage()
         await payment_storage.initialize_payment_storage()
         await initialize_scheduled_messages_storage()
@@ -66,8 +52,6 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
         self.base = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     async def asyncTearDown(self):
-        for config_patch in reversed(self.reminder_config_patches):
-            config_patch.stop()
         if self.previous_db_path is None:
             os.environ.pop("PROTOCOL_DB_PATH", None)
         else:
@@ -173,6 +157,29 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             1,
         )
 
+    async def test_opted_in_reminder_sends_after_ten_minutes_without_url_config(
+        self,
+    ):
+        await self._allow()
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base + timedelta(minutes=10),
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        processor = ScheduledMessageProcessor(bot, interval_seconds=15)
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await processor.process_due(self.base + timedelta(minutes=9))
+            bot.send_message.assert_not_awaited()
+            await processor.process_due(self.base + timedelta(minutes=10))
+        bot.send_message.assert_awaited_once()
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
+
     async def test_reopening_same_card_does_not_create_duplicate(self):
         await self._allow()
         first = await schedule_purchase_reminder(
@@ -266,6 +273,8 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             scheduled_at=self.base,
         )
         await set_marketing_consent(1001, False)
+        self.assertFalse(await get_marketing_consent_status(1001))
+        await initialize_scheduled_messages_storage()
         self.assertFalse(await get_marketing_consent_status(1001))
         self.assertEqual((await get_scheduled_message(job["id"]))["status"], "canceled")
         self.assertIsNone(
@@ -902,7 +911,7 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
         bot.send_message.assert_not_awaited()
         self.assertEqual((await get_scheduled_message(job["id"]))["status"], "skipped")
 
-    async def test_disabled_or_unconfigured_reminders_do_not_send_existing_jobs(self):
+    async def test_disabled_reminders_do_not_send_existing_jobs(self):
         await self._allow()
         job = await schedule_purchase_reminder(
             1001,
@@ -911,10 +920,7 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             scheduled_at=self.base,
         )
         bot = SimpleNamespace(send_message=AsyncMock())
-        with (
-            patch.object(scheduled_module, "PURCHASE_REMINDER_ENABLED", False),
-            patch.object(scheduled_module, "MARKETING_CONSENT_URL", ""),
-        ):
+        with patch.object(scheduled_module, "PURCHASE_REMINDER_ENABLED", False):
             await ScheduledMessageProcessor(bot).process_due(self.base)
         bot.send_message.assert_not_awaited()
         self.assertEqual((await get_scheduled_message(job["id"]))["status"], "pending")
@@ -928,7 +934,7 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
-    async def test_no_consent_or_empty_document_prevents_new_job(self):
+    async def test_no_consent_prevents_new_job(self):
         self.assertIsNone(
             await schedule_purchase_reminder(
                 1001,
@@ -937,16 +943,6 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
                 scheduled_at=self.base,
             )
         )
-        await self._allow()
-        with patch.object(scheduled_storage_module, "MARKETING_CONSENT_URL", ""):
-            self.assertIsNone(
-                await schedule_purchase_reminder(
-                    1001,
-                    "back",
-                    now=self.base,
-                    scheduled_at=self.base,
-                )
-            )
 
     async def test_failed_send_is_not_retried_automatically(self):
         await self._allow()
@@ -985,6 +981,7 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             ),
             1,
         )
+        await initialize_scheduled_messages_storage()
         self.assertEqual((await get_scheduled_message(job["id"]))["status"], "failed")
 
     async def test_bundle_purchase_cancels_all_related_reminders(self):

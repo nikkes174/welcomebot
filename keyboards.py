@@ -117,7 +117,6 @@ def protocol_detail_keyboard(
     *,
     can_pay: bool,
     already_purchased: bool = False,
-    show_marketing_consent: bool = False,
 ):
     kb = InlineKeyboardBuilder()
     if already_purchased:
@@ -136,17 +135,28 @@ def protocol_detail_keyboard(
                 icon_custom_emoji_id="5242609103527746759",
             )
         )
-    if show_marketing_consent:
-        kb.add(
-            InlineKeyboardButton(
-                text="🔔 Разрешить напоминания",
-                callback_data=f"marketing_consent:allow:{protocol_code}",
-            )
-        )
     kb.add(
         InlineKeyboardButton(
             text="◀️ Назад",
             callback_data="protocol_menu",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def purchase_reminder_consent_keyboard(protocol_code: str):
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="Разрешить напоминания",
+            callback_data=f"marketing_consent:allow:{protocol_code}",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="Нет, спасибо",
+            callback_data="purchase_reminder:decline",
         )
     )
     kb.adjust(1)
