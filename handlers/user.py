@@ -2,8 +2,14 @@ import logging
 from html import escape
 
 from aiogram import F, Router, types
+from aiogram.types import LinkPreviewOptions
 
-from config import CHANNEL_LINK
+from config import (
+    CHANNEL_LINK,
+    OFFER_URL,
+    PERSONAL_DATA_CONSENT_URL,
+    PRIVACY_POLICY_URL,
+)
 from keyboards import (
     start_keyboard,
     only_subscribed_keyboard,
@@ -29,6 +35,23 @@ from service.file_storage import load_file
 from service.subscription import is_subscribed
 
 router = Router()
+
+
+def _purchase_agreement_text(button_label: str) -> str:
+    return (
+        f'Нажимая кнопку «{escape(button_label, quote=True)}», вы принимаете условия '
+        f'<a href="{escape(OFFER_URL, quote=True)}">публичной оферты</a>, '
+        'даёте '
+        f'<a href="{escape(PERSONAL_DATA_CONSENT_URL, quote=True)}">'
+        'согласие на обработку персональных данных</a> '
+        'и подтверждаете, что ознакомились с '
+        f'<a href="{escape(PRIVACY_POLICY_URL, quote=True)}">'
+        'политикой обработки персональных данных</a>.'
+    )
+
+
+def purchase_agreement_text() -> str:
+    return _purchase_agreement_text("Оплатить")
 
 
 def _product_description(
@@ -183,6 +206,7 @@ async def select_protocol(callback: types.CallbackQuery):
         type(protocol["price_rub"]) is int
         and protocol["price_rub"] > 0
     )
+    can_pay = price_available and materials_available and not owned
     description = _product_description(
         protocol_code,
         protocol["price_rub"],
@@ -202,13 +226,16 @@ async def select_protocol(callback: types.CallbackQuery):
             "\n\nПокупка пока недоступна: необходимые материалы ещё не "
             "загружены."
         )
+    if can_pay:
+        description += "\n\n" + purchase_agreement_text()
 
     await callback.message.answer(
         description,
         parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
         reply_markup=protocol_detail_keyboard(
             protocol_code,
-            can_pay=price_available and materials_available and not owned,
+            can_pay=can_pay,
             already_purchased=owned,
         ),
     )
@@ -298,8 +325,11 @@ async def start_protocol_payment(callback: types.CallbackQuery):
     await callback.message.answer(
         f"Интенсив: {PROTOCOL_NAMES[protocol_code]}\n"
         f"Стоимость заказа: {format_protocol_price(order['amount_rub'])}\n\n"
+        f"{_purchase_agreement_text('Перейти к оплате')}\n\n"
         "Нажми кнопку ниже, чтобы перейти к оплате. Материалы будут выданы "
         "после серверного подтверждения платежа.",
+        parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
         reply_markup=payment_confirmation_keyboard(confirmation_url),
     )
 
@@ -403,4 +433,3 @@ async def check_sub(callback: types.CallbackQuery):
         await callback.bot.send_photo(user_id, file_id)
 
     await callback.answer("✅")
-

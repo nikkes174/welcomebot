@@ -35,6 +35,13 @@ GROUP_LINK = "https://t.me/test_fit_chat"
 
 CHECK_GROUP = "@test_fit_chat"
 
+# Публичная оферта
+OFFER_URL = "https://drive.google.com/file/d/1irQdEarHiiawfihKLrKiUYQ5F3oBGLM0/view"
+# Согласие на обработку персональных данных
+PERSONAL_DATA_CONSENT_URL = "https://drive.google.com/file/d/19mj5_JjmIOpHbg1jXzdD7g31HSYMEDz4/view"
+# Политика обработки персональных данных
+PRIVACY_POLICY_URL = "https://drive.google.com/file/d/19mj5_JjmIOpHbg1jXzdD7g31HSYMEDz4/view"
+
 
 def _optional_group_id(variable_name: str) -> Optional[int]:
     value = os.getenv(variable_name, "").strip()

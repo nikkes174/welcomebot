@@ -874,6 +874,8 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                         "<b>Стоимость комплекта: 3 490 ₽</b>"
                     ),
                 }
+                for code in expected:
+                    expected[code] += "\n\n" + user_handlers.purchase_agreement_text()
                 for code in ("back", "shoulders", "arms", "all"):
                     message = fake_message()
                     callback = fake_callback(
@@ -889,6 +891,11 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(
                         message.answer.await_args.kwargs["parse_mode"],
                         "HTML",
+                    )
+                    self.assertTrue(
+                        message.answer.await_args.kwargs[
+                            "link_preview_options"
+                        ].is_disabled
                     )
 
                 bot.get_chat.assert_has_awaits(
@@ -975,6 +982,74 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             buttons[0].icon_custom_emoji_id,
             "5242609103527746759",
+        )
+        self.assertIn(
+            'Нажимая кнопку «Перейти к оплате»,',
+            message.answer.await_args.args[0],
+        )
+        self.assertIn(
+            'href="https://drive.google.com/file/d/1irQdEarHiiawfihKLrKiUYQ5F3oBGLM0/view"',
+            message.answer.await_args.args[0],
+        )
+        self.assertEqual(
+            message.answer.await_args.kwargs["parse_mode"],
+            "HTML",
+        )
+        self.assertTrue(
+            message.answer.await_args.kwargs[
+                "link_preview_options"
+            ].is_disabled
+        )
+
+    async def test_purchase_agreement_is_shown_only_when_purchase_is_available(
+        self,
+    ):
+        await set_protocol_price("back", 1290)
+        await replace_protocol_materials(
+            "back",
+            [{"type": "text", "text": "back", "entities": []}],
+        )
+
+        available_message = fake_message()
+        with patch.object(
+            user_handlers.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await select_protocol(
+                fake_callback("protocol_back", message=available_message)
+            )
+        available_text = available_message.answer.await_args.args[0]
+        self.assertIn("Нажимая кнопку «Оплатить»", available_text)
+        self.assertIn(
+            'href="https://drive.google.com/file/d/1irQdEarHiiawfihKLrKiUYQ5F3oBGLM0/view"',
+            available_text,
+        )
+        self.assertIn(
+            'href="https://drive.google.com/file/d/19mj5_JjmIOpHbg1jXzdD7g31HSYMEDz4/view"',
+            available_text,
+        )
+
+        owned_message = fake_message()
+        with patch.object(
+            user_handlers.payment_service,
+            "has_access",
+            AsyncMock(return_value=True),
+        ):
+            await select_protocol(
+                fake_callback("protocol_back", message=owned_message)
+            )
+        owned_text = owned_message.answer.await_args.args[0]
+        self.assertIn("Ты уже приобрёл этот интенсив", owned_text)
+        self.assertNotIn("публичной оферты", owned_text)
+
+        unavailable_message = fake_message()
+        await select_protocol(
+            fake_callback("protocol_shoulders", message=unavailable_message)
+        )
+        self.assertNotIn(
+            "публичной оферты",
+            unavailable_message.answer.await_args.args[0],
         )
 
     async def test_protocol_without_price_or_materials_has_no_pay_button(self):
