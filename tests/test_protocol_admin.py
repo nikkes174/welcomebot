@@ -1345,6 +1345,23 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_product_cards_use_verified_emojis_and_only_legal_links(
         self,
     ):
+        self.assertEqual(
+            PDF_EMOJI,
+            '<tg-emoji emoji-id="5251558986443932784">📄</tg-emoji>',
+        )
+        self.assertEqual(
+            FOOD_EMOJI,
+            '<tg-emoji emoji-id="5224224418707820283">🥗</tg-emoji>',
+        )
+        self.assertEqual(
+            LOCK_EMOJI,
+            '<tg-emoji emoji-id="5197288608620360453">🔒</tg-emoji>',
+        )
+        self.assertEqual(
+            MONEY_EMOJI,
+            '<tg-emoji emoji-id="5366223171454278937">💰</tg-emoji>',
+        )
+
         product_codes = ("back", "shoulders", "arms", "all")
         for code in product_codes:
             await set_protocol_price(code, 2500 if code == "all" else 1000)
@@ -1362,6 +1379,17 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 user_handlers,
                 "get_marketing_consent_status",
                 AsyncMock(return_value=None),
+            ),
+            patch.object(
+                user_handlers,
+                "get_configured_group_titles",
+                AsyncMock(
+                    return_value={
+                        "back": "Back Club",
+                        "shoulders": "Delts Club",
+                        "arms": "Arms Club",
+                    }
+                ),
             ),
             patch.object(
                 user_handlers,
@@ -1393,6 +1421,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn(PDF_EMOJI, card_text)
             self.assertIn(FOOD_EMOJI, card_text)
+            self.assertIn(LOCK_EMOJI, card_text)
             self.assertIn(MONEY_EMOJI, card_text)
             self.assertEqual(card_text.count("<a href="), 3)
             self.assertIn(f'href="{OFFER_URL}"', card_text)

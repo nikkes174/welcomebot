@@ -2,8 +2,8 @@
 
 PDF_EMOJI = '<tg-emoji emoji-id="5251558986443932784">📄</tg-emoji>'
 FOOD_EMOJI = '<tg-emoji emoji-id="5224224418707820283">🥗</tg-emoji>'
-LOCK_EMOJI = "🔒"
-MONEY_EMOJI = "💰"
+LOCK_EMOJI = '<tg-emoji emoji-id="5197288608620360453">🔒</tg-emoji>'
+MONEY_EMOJI = '<tg-emoji emoji-id="5366223171454278937">💰</tg-emoji>'
 
 
 BACK_PRODUCT_DESCRIPTION = (
