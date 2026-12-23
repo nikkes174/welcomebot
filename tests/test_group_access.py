@@ -545,7 +545,7 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.send_message.await_count, 2)
             self.assertEqual(
                 bot.send_message.await_args_list[0].args[1],
-                delivery_success_text("back"),
+                await delivery_success_text("back"),
             )
             self.assertEqual(
                 bot.send_message.await_args_list[1].kwargs["text"],

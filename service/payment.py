@@ -13,6 +13,7 @@ from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 
 from service import payment_storage
 from service.group_access import send_group_access_message
+from service.message_templates import render_template
 from service.protocol_materials import (
     deduplicate_pending_bundle_items,
     resolve_bundle_materials,
@@ -37,18 +38,19 @@ PAYMENT_CHECK_INTERVAL = 15
 RECOVERY_INTERVAL = 30
 
 
-def delivery_success_text(protocol_code: str) -> str:
+async def delivery_success_text(protocol_code: str) -> str:
     if protocol_code == "all":
-        return (
-            "Оплата прошла успешно!\n\n"
-            "К отправке готовы интенсивы "
-            f"{PROTOCOL_NAMES['back']}, {PROTOCOL_NAMES['shoulders']} "
-            f"и {PROTOCOL_NAMES['arms']}."
+        product_name = (
+            f"интенсивы {PROTOCOL_NAMES['back']}, "
+            f"{PROTOCOL_NAMES['shoulders']} и {PROTOCOL_NAMES['arms']}"
         )
-    return (
-        "Оплата прошла успешно!\n\n"
-        f"К отправке готовы материалы интенсива "
-        f"«{PROTOCOL_NAMES[protocol_code]}»."
+    else:
+        product_name = (
+            f"материалы интенсива «{PROTOCOL_NAMES[protocol_code]}»"
+        )
+    return await render_template(
+        "payment_success",
+        {"product_name": product_name},
     )
 
 
@@ -784,12 +786,14 @@ class PaymentService:
 
             try:
                 if not delivery["notice_sent"]:
+                    success_text = await delivery_success_text(
+                        delivery["protocol_code"]
+                    )
                     await self._send_with_retries(
                         lambda: self._active_bot.send_message(
                             delivery["user_id"],
-                            delivery_success_text(
-                                delivery["protocol_code"]
-                            ),
+                            success_text,
+                            parse_mode="HTML",
                         )
                     )
                     await payment_storage.mark_delivery_notice_sent(

@@ -5,12 +5,12 @@ from aiogram import Bot, F, Router, types
 from keyboards import group_invite_keyboard
 from service import payment_storage
 from service.group_access import (
-    GROUP_ACCESS_MESSAGE,
     configured_groups_for_purchases,
     create_user_invite_links,
     get_user_purchased_protocols,
     protocol_codes_for_chat,
 )
+from service.message_templates import render_template
 
 
 router = Router()
@@ -29,21 +29,23 @@ async def show_my_groups(callback: types.CallbackQuery):
             user_id,
         )
         await callback.message.answer(
-            "Не удалось проверить доступ. Попробуйте позже."
+            await render_template("group_access_check_error"),
+            parse_mode="HTML",
         )
         return
 
     if not purchased_codes:
         await callback.message.answer(
-            "У вас пока нет доступа к закрытым группам.\n"
-            "Приобретите тренировочный протокол, чтобы получить доступ."
+            await render_template("group_access_no_entitlement"),
+            parse_mode="HTML",
         )
         return
 
     configured = configured_groups_for_purchases(purchased_codes)
     if not configured:
         await callback.message.answer(
-            "Доступ к закрытым группам пока не настроен."
+            await render_template("group_access_not_configured"),
+            parse_mode="HTML",
         )
         return
 
@@ -53,13 +55,21 @@ async def show_my_groups(callback: types.CallbackQuery):
     )
     if not groups:
         await callback.message.answer(
-            "Не удалось подготовить ссылку для вступления. "
-            "Попробуйте позже."
+            await render_template("group_access_invite_error"),
+            parse_mode="HTML",
         )
         return
 
     await callback.message.answer(
-        GROUP_ACCESS_MESSAGE,
+        await render_template(
+            "group_access_success",
+            {
+                "group_name": ", ".join(
+                    group["name"] for group in groups
+                )
+            },
+        ),
+        parse_mode="HTML",
         reply_markup=group_invite_keyboard(groups),
     )
 

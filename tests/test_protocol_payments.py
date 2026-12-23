@@ -155,7 +155,10 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
                 payload["description"],
                 f"Протокол «{PROTOCOL_NAMES[code]}»",
             )
-            self.assertIn(PROTOCOL_NAMES[code], delivery_success_text(code))
+            self.assertIn(
+                PROTOCOL_NAMES[code],
+                await delivery_success_text(code),
+            )
             self.assertTrue(payload["capture"])
             self.assertEqual(
                 payload["confirmation"]["return_url"],
@@ -180,7 +183,7 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         for code in INDIVIDUAL_PROTOCOL_CODES:
             self.assertIn(
                 PROTOCOL_NAMES[code],
-                delivery_success_text("all"),
+                await delivery_success_text("all"),
             )
         self.assertEqual(
             list(order["materials"]),
@@ -876,7 +879,8 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await restarted_service.has_access(700, "back"))
             bot.send_message.assert_any_await(
                 700,
-                delivery_success_text("back"),
+                await delivery_success_text("back"),
+                parse_mode="HTML",
             )
             bot.send_document.assert_awaited_once()
         finally:

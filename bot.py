@@ -15,6 +15,7 @@ from handlers.join_request import router as join_router
 from handlers.group_access import router as group_access_router
 from service.file_storage import migrate_legacy_storage
 from service.group_access import check_group_permissions
+from service.message_templates import initialize_message_templates_storage
 from service.protocol_storage import initialize_protocol_storage
 from service.payment import payment_service
 from service.scheduled_messages import scheduled_message_processor
@@ -51,6 +52,7 @@ async def on_startup(bot: Bot, admin_ids: list[int]):
 async def main():
     await asyncio.to_thread(migrate_legacy_storage)
     await initialize_protocol_storage()
+    await initialize_message_templates_storage()
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())

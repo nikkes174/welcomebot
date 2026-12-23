@@ -141,6 +141,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 "admin_protocol:arms",
                 "admin_protocol:all",
                 "admin_guide",
+                "mt:open",
             ],
         )
 
@@ -1597,6 +1598,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         bot = SimpleNamespace(id=123, send_document=AsyncMock())
         callback = fake_callback("get_file", bot=bot)
         send_guide = AsyncMock(return_value=GuideDeliveryResult.SENT)
+        schedule_reminder = AsyncMock()
         with (
             patch.object(
                 user_handlers,
@@ -1608,10 +1610,36 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 "send_free_guide",
                 send_guide,
             ),
+            patch.object(
+                user_handlers,
+                "schedule_purchase_reminder",
+                schedule_reminder,
+            ),
         ):
             await user_handlers.get_file(callback)
         send_guide.assert_awaited_once_with(bot, 1001)
         callback.answer.assert_awaited_once_with("✅")
+        callback.message.answer.assert_awaited_once()
+        self.assertEqual(
+            callback.message.answer.await_args.args[0],
+            "Теперь у тебя есть всё, чтобы сделать первый шаг 🔥\n\n"
+            "Но если ты хочешь системно прогрессировать,\n"
+            "а не просто тренироваться наугад, я подготовил\n"
+            "для тебя авторские тренировочные протоколы.\n\n"
+            "В них уже продуманы упражнения, техника выполнения,\n"
+            "биомеханика и прогрессия нагрузок.\n\n"
+            "Выбирай свой протокол и начинай двигаться\n"
+            "к результату!",
+        )
+        self.assertEqual(
+            callback.message.answer.await_args.kwargs["reply_markup"],
+            await protocols_keyboard(),
+        )
+        self.assertEqual(
+            callback.message.answer.await_args.kwargs["parse_mode"],
+            "HTML",
+        )
+        schedule_reminder.assert_not_awaited()
 
     async def test_get_file_does_not_deliver_before_subscription(self):
         bot = SimpleNamespace(id=123, send_document=AsyncMock())
@@ -1672,7 +1700,11 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
 
         send_guide.assert_awaited_once_with(bot, 1001)
         callback.answer.assert_awaited_once_with("✅")
-        callback.message.answer.assert_not_awaited()
+        callback.message.answer.assert_awaited_once()
+        self.assertEqual(
+            callback.message.answer.await_args.kwargs["reply_markup"],
+            await protocols_keyboard(),
+        )
 
     async def test_invalid_guide_shows_unavailable_without_success_ack(self):
         bot = SimpleNamespace(id=123, send_document=AsyncMock())
@@ -1695,6 +1727,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             callback.message.answer.await_args.args[0],
             "Гайд временно недоступен. Попробуй немного позже.",
         )
+        self.assertEqual(callback.message.answer.await_count, 1)
         callback.answer.assert_awaited_once_with()
 
 if __name__ == "__main__":

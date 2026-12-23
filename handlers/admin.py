@@ -8,7 +8,7 @@ from typing import Optional
 from uuid import uuid4
 
 from aiogram import F, Router, types
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 
@@ -16,8 +16,13 @@ from config import ADMINS
 from keyboards import (
     admin_keyboard,
     format_protocol_price,
+    group_access_templates_keyboard,
     guide_admin_keyboard,
     guide_upload_cancel_keyboard,
+    message_template_editor_keyboard,
+    message_template_restore_keyboard,
+    message_template_review_keyboard,
+    message_templates_keyboard,
     protocol_admin_keyboard,
     protocol_price_cancel_keyboard,
     protocol_upload_keyboard,
@@ -27,6 +32,17 @@ from service.protocol_materials import (
     extract_material,
     resolve_bundle_materials,
     send_material,
+)
+from service.message_templates import (
+    MAX_TEMPLATE_LENGTH,
+    get_template_info,
+    list_templates,
+    message_to_html,
+    render_template_content,
+    restore_default_template,
+    sample_template_values,
+    save_template,
+    validate_template,
 )
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
@@ -41,7 +57,11 @@ from service.protocol_storage import (
     replace_protocol_materials,
     set_protocol_price,
 )
-from service.states import AdminProtocolState, AdminUploadState
+from service.states import (
+    AdminMessageTemplateState,
+    AdminProtocolState,
+    AdminUploadState,
+)
 
 
 router = Router()
@@ -201,6 +221,130 @@ async def _matches_upload_session(
     return code, upload_id
 
 
+async def _message_template_definition(
+    template_key: str,
+) -> Optional[dict]:
+    for template in await list_templates():
+        if template["template_key"] == template_key:
+            return template
+    return None
+
+
+def _message_template_variables_text(template: dict) -> str:
+    variables = template["variables"]
+    if not variables:
+        return "Доступные переменные: нет."
+
+    required = set(template["required_variables"])
+    lines = ["Доступные переменные:"]
+    for name, description in variables.items():
+        marker = " (обязательная)" if name in required else " (необязательная)"
+        lines.append(f"{{{name}}}{marker} — {description}")
+    return "\n".join(lines)
+
+
+async def _show_message_template_menu(
+    message: types.Message,
+    *,
+    group_access: bool = False,
+) -> None:
+    templates = await list_templates()
+    if group_access:
+        await message.answer(
+            "Сообщения о доступе к группам.\nВыбери текст для редактирования.",
+            reply_markup=group_access_templates_keyboard(templates),
+        )
+        return
+    await message.answer(
+        "Редактирование текстов.\nВыбери сообщение для редактирования.",
+        reply_markup=message_templates_keyboard(templates),
+    )
+
+
+async def _show_message_template_editor(
+    message: types.Message,
+    template_key: str,
+) -> None:
+    template = await _message_template_definition(template_key)
+    if template is None:
+        await message.answer("Неизвестный шаблон сообщения.")
+        return
+
+    info = await get_template_info(template_key)
+    try:
+        preview = render_template_content(
+            template_key,
+            info["content_html"],
+            sample_template_values(template_key),
+        )
+        await message.answer(preview, parse_mode="HTML")
+    except (TelegramAPIError, ValueError) as error:
+        await message.answer(
+            "Не удалось показать предпросмотр текущего текста: "
+            f"{error}"
+        )
+
+    status_text = (
+        "Пользовательская версия"
+        if info["is_custom"]
+        else "Стандартная версия"
+    )
+    details = (
+        f"<b>{template['label']}</b>\n"
+        f"Статус: {status_text}\n"
+        f"{_message_template_variables_text(template)}"
+    )
+    await message.answer(
+        details,
+        parse_mode="HTML",
+        reply_markup=message_template_editor_keyboard(
+            template_key,
+            template["section"],
+        ),
+    )
+
+
+async def _require_idle_template_session(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+) -> bool:
+    if await state.get_state() is not None:
+        await callback.answer(
+            "Сначала заверши текущую операцию через /cancel.",
+            show_alert=True,
+        )
+        return False
+    return True
+
+
+async def _matches_template_session(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+    expected_state: str,
+    template_key: str,
+    token: str,
+) -> bool:
+    data = await state.get_data()
+    if (
+        await state.get_state() != expected_state
+        or data.get("template_key") != template_key
+        or data.get("session_token") != token
+    ):
+        await callback.answer("Эта кнопка устарела.", show_alert=True)
+        return False
+    return True
+
+
+def _message_template_edit_prompt(template: dict) -> str:
+    return (
+        f"Отправь новый текст для сообщения «{template['label']}» одним "
+        "сообщением.\n\n"
+        f"{_message_template_variables_text(template)}\n\n"
+        f"Максимальная длина — {MAX_TEMPLATE_LENGTH} символов. "
+        "Чтобы выйти без сохранения, отправь /cancel."
+    )
+
+
 @router.message(Command("admin"))
 async def admin_panel(message: types.Message, state: FSMContext):
     if not is_admin_private(message):
@@ -208,6 +352,484 @@ async def admin_panel(message: types.Message, state: FSMContext):
     async with upload_locks[message.from_user.id]:
         await state.clear()
     await _show_protocol_menu(message)
+
+
+@router.callback_query(F.data == "mt:open")
+async def open_message_template_menu(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if not await _require_idle_template_session(callback, state):
+        return
+    await callback.answer()
+    await _show_message_template_menu(callback.message)
+
+
+@router.callback_query(F.data == "mt:group")
+async def open_group_access_template_menu(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if not await _require_idle_template_session(callback, state):
+        return
+    await callback.answer()
+    await _show_message_template_menu(
+        callback.message,
+        group_access=True,
+    )
+
+
+@router.callback_query(F.data == "mt:main")
+async def back_to_message_template_menu(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if not await _require_idle_template_session(callback, state):
+        return
+    await callback.answer()
+    await _show_message_template_menu(callback.message)
+
+
+@router.callback_query(F.data.startswith("mt:back:"))
+async def back_from_message_template_editor(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if not await _require_idle_template_session(callback, state):
+        return
+    section = (callback.data or "").rsplit(":", 1)[-1]
+    if section not in {"main", "group_access"}:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    await callback.answer()
+    await _show_message_template_menu(
+        callback.message,
+        group_access=section == "group_access",
+    )
+
+
+@router.callback_query(F.data.startswith("mt:select:"))
+async def select_message_template(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if not await _require_idle_template_session(callback, state):
+        return
+    template_key = (callback.data or "").removeprefix("mt:select:")
+    if await _message_template_definition(template_key) is None:
+        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        return
+    await callback.answer()
+    await _show_message_template_editor(callback.message, template_key)
+
+
+@router.callback_query(F.data.startswith("mt:preview:"))
+async def preview_message_template(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if not await _require_idle_template_session(callback, state):
+        return
+    template_key = (callback.data or "").removeprefix("mt:preview:")
+    if await _message_template_definition(template_key) is None:
+        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        info = await get_template_info(template_key)
+        preview = render_template_content(
+            template_key,
+            info["content_html"],
+            sample_template_values(template_key),
+        )
+        await callback.message.answer(preview, parse_mode="HTML")
+    except (TelegramAPIError, ValueError) as error:
+        await callback.message.answer(
+            f"Не удалось выполнить предпросмотр: {error}"
+        )
+
+
+@router.callback_query(F.data.startswith("mt:edit:"))
+async def edit_message_template(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    template_key = (callback.data or "").removeprefix("mt:edit:")
+    template = await _message_template_definition(template_key)
+    if template is None:
+        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        return
+
+    token = uuid4().hex[:8]
+    async with upload_locks[callback.from_user.id]:
+        if await state.get_state() is not None:
+            await callback.answer(
+                "Сначала заверши текущую операцию через /cancel.",
+                show_alert=True,
+            )
+            return
+        await state.set_state(AdminMessageTemplateState.waiting_for_text)
+        await state.update_data(
+            template_key=template_key,
+            session_token=token,
+        )
+    await callback.answer()
+    await callback.message.answer(_message_template_edit_prompt(template))
+
+
+@router.callback_query(F.data.startswith("mt:restore:"))
+async def preview_message_template_restore(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    template_key = (callback.data or "").removeprefix("mt:restore:")
+    template = await _message_template_definition(template_key)
+    if template is None:
+        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        return
+
+    token = uuid4().hex[:8]
+    async with upload_locks[callback.from_user.id]:
+        if await state.get_state() is not None:
+            await callback.answer(
+                "Сначала заверши текущую операцию через /cancel.",
+                show_alert=True,
+            )
+            return
+        await state.set_state(
+            AdminMessageTemplateState.confirming_restore
+        )
+        await state.update_data(
+            template_key=template_key,
+            session_token=token,
+        )
+
+    await callback.answer()
+    try:
+        preview = render_template_content(
+            template_key,
+            template["default"],
+            sample_template_values(template_key),
+        )
+        await callback.message.answer(
+            preview,
+            parse_mode="HTML",
+            reply_markup=message_template_restore_keyboard(
+                template_key,
+                token,
+            ),
+        )
+    except (TelegramAPIError, ValueError) as error:
+        async with upload_locks[callback.from_user.id]:
+            data = await state.get_data()
+            if data.get("session_token") == token:
+                await state.clear()
+        await callback.message.answer(
+            "Не удалось проверить стандартный текст через Telegram: "
+            f"{error}. Сохранённая версия не изменена."
+        )
+
+
+@router.message(
+    AdminMessageTemplateState.waiting_for_text,
+    _is_not_service_command,
+)
+async def receive_message_template_text(
+    message: types.Message,
+    state: FSMContext,
+):
+    if not is_admin_private(message):
+        await state.clear()
+        return
+    if await state.get_state() != AdminMessageTemplateState.waiting_for_text.state:
+        return
+    if isinstance(message.text, str) and message.text.startswith("/"):
+        await message.answer(
+            "Отправь текст сообщения, а для выхода используй /cancel."
+        )
+        return
+    if isinstance(message.text, str) and len(message.text) > MAX_TEMPLATE_LENGTH:
+        await message.answer(
+            f"Текст слишком длинный. Максимум — {MAX_TEMPLATE_LENGTH} символов."
+        )
+        return
+
+    data = await state.get_data()
+    template_key = data.get("template_key")
+    template = await _message_template_definition(template_key)
+    if template is None:
+        await state.clear()
+        await message.answer("Шаблон не найден. Начни редактирование заново.")
+        return
+    try:
+        content_html = message_to_html(message)
+        validate_template(template_key, content_html)
+        preview = render_template_content(
+            template_key,
+            content_html,
+            sample_template_values(template_key),
+        )
+    except ValueError as error:
+        await message.answer(f"Не удалось принять текст: {error}")
+        return
+
+    token = uuid4().hex[:8]
+    async with upload_locks[message.from_user.id]:
+        if (
+            await state.get_state()
+            != AdminMessageTemplateState.waiting_for_text.state
+        ):
+            return
+        await state.update_data(
+            template_key=template_key,
+            candidate_html=content_html,
+            session_token=token,
+        )
+        await state.set_state(AdminMessageTemplateState.reviewing_text)
+
+    try:
+        await message.answer(
+            preview,
+            parse_mode="HTML",
+            reply_markup=message_template_review_keyboard(
+                template_key,
+                token,
+            ),
+        )
+    except TelegramAPIError as error:
+        async with upload_locks[message.from_user.id]:
+            data = await state.get_data()
+            if data.get("session_token") == token:
+                await state.set_state(
+                    AdminMessageTemplateState.waiting_for_text
+                )
+                await state.update_data(
+                    candidate_html=None,
+                    session_token=uuid4().hex[:8],
+                )
+        await message.answer(
+            "Telegram не принял предпросмотр; текст не сохранён. "
+            f"Причина: {error}"
+        )
+
+
+@router.callback_query(F.data.startswith("mt:save:"))
+async def save_message_template(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    _, _, template_key, token = parts
+
+    async with upload_locks[callback.from_user.id]:
+        if not await _matches_template_session(
+            callback,
+            state,
+            AdminMessageTemplateState.reviewing_text.state,
+            template_key,
+            token,
+        ):
+            return
+        data = await state.get_data()
+        content_html = data.get("candidate_html")
+        try:
+            validate_template(template_key, content_html)
+            await save_template(
+                template_key,
+                content_html,
+                callback.from_user.id,
+            )
+        except ValueError as error:
+            await callback.answer(str(error), show_alert=True)
+            return
+        except Exception:
+            logging.exception(
+                "Could not save message template %s for admin %s",
+                template_key,
+                callback.from_user.id,
+            )
+            await callback.answer(
+                "Не удалось сохранить текст. Предыдущая версия не изменена.",
+                show_alert=True,
+            )
+            return
+        await state.clear()
+
+    await callback.answer("Текст сохранён.")
+    await _show_message_template_editor(callback.message, template_key)
+
+
+@router.callback_query(F.data.startswith("mt:again:"))
+async def edit_message_template_again(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    _, _, template_key, token = parts
+    async with upload_locks[callback.from_user.id]:
+        if not await _matches_template_session(
+            callback,
+            state,
+            AdminMessageTemplateState.reviewing_text.state,
+            template_key,
+            token,
+        ):
+            return
+        template = await _message_template_definition(template_key)
+        if template is None:
+            await callback.answer("Шаблон не найден.", show_alert=True)
+            await state.clear()
+            return
+        next_token = uuid4().hex[:8]
+        await state.set_state(AdminMessageTemplateState.waiting_for_text)
+        await state.update_data(
+            candidate_html=None,
+            session_token=next_token,
+        )
+    await callback.answer()
+    await callback.message.answer(_message_template_edit_prompt(template))
+
+
+@router.callback_query(F.data.startswith("mt:cancel:"))
+async def cancel_message_template_edit(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    _, _, template_key, token = parts
+    async with upload_locks[callback.from_user.id]:
+        if not await _matches_template_session(
+            callback,
+            state,
+            AdminMessageTemplateState.reviewing_text.state,
+            template_key,
+            token,
+        ):
+            return
+        await state.clear()
+    await callback.answer("Изменение отменено.")
+    await callback.message.answer(
+        "Изменение отменено. Сохранённая версия не изменена."
+    )
+    await _show_message_template_editor(callback.message, template_key)
+
+
+@router.callback_query(F.data.startswith("mt:restore_confirm:"))
+async def confirm_message_template_restore(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    _, _, template_key, token = parts
+    async with upload_locks[callback.from_user.id]:
+        if not await _matches_template_session(
+            callback,
+            state,
+            AdminMessageTemplateState.confirming_restore.state,
+            template_key,
+            token,
+        ):
+            return
+        try:
+            await restore_default_template(
+                template_key,
+                callback.from_user.id,
+            )
+        except ValueError as error:
+            await callback.answer(str(error), show_alert=True)
+            return
+        except Exception:
+            logging.exception(
+                "Could not restore message template %s for admin %s",
+                template_key,
+                callback.from_user.id,
+            )
+            await callback.answer(
+                "Не удалось восстановить текст. Предыдущая версия не изменена.",
+                show_alert=True,
+            )
+            return
+        await state.clear()
+    await callback.answer("Стандартный текст восстановлен.")
+    await _show_message_template_editor(callback.message, template_key)
+
+
+@router.callback_query(F.data.startswith("mt:restore_cancel:"))
+async def cancel_message_template_restore(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    _, _, template_key, token = parts
+    async with upload_locks[callback.from_user.id]:
+        if not await _matches_template_session(
+            callback,
+            state,
+            AdminMessageTemplateState.confirming_restore.state,
+            template_key,
+            token,
+        ):
+            return
+        await state.clear()
+    await callback.answer("Сброс отменён.")
+    await callback.message.answer(
+        "Сброс отменён. Сохранённая версия не изменена."
+    )
+    await _show_message_template_editor(callback.message, template_key)
 
 
 @router.message(Command("status"))
@@ -239,6 +861,9 @@ async def cancel_admin_operation(
             AdminProtocolState.waiting_for_materials.state,
             AdminProtocolState.waiting_for_price.state,
             AdminUploadState.waiting_for_file.state,
+            AdminMessageTemplateState.waiting_for_text.state,
+            AdminMessageTemplateState.reviewing_text.state,
+            AdminMessageTemplateState.confirming_restore.state,
         }
         if current_state not in active_states:
             await message.answer("Сейчас нет активной операции.")
@@ -259,6 +884,14 @@ async def cancel_admin_operation(
         await _show_protocol(message, code)
     elif current_state == AdminUploadState.waiting_for_file.state:
         await _show_guide_menu(message)
+    elif current_state in {
+        AdminMessageTemplateState.waiting_for_text.state,
+        AdminMessageTemplateState.reviewing_text.state,
+        AdminMessageTemplateState.confirming_restore.state,
+    }:
+        template_key = data.get("template_key")
+        if await _message_template_definition(template_key) is not None:
+            await _show_message_template_editor(message, template_key)
 
 
 @router.callback_query(F.data == "admin_back")

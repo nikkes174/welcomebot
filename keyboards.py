@@ -199,6 +199,7 @@ def admin_keyboard():
         (PROTOCOL_NAMES["arms"], "admin_protocol:arms"),
         (PROTOCOL_NAMES["all"], "admin_protocol:all"),
         ("Управление гайдом", "admin_guide"),
+        ("Редактирование текстов", "mt:open"),
     ):
         kb.add(
             InlineKeyboardButton(
@@ -206,6 +207,113 @@ def admin_keyboard():
                 callback_data=callback_data,
             )
         )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def message_templates_keyboard(templates):
+    kb = InlineKeyboardBuilder()
+    for template in templates:
+        if template["section"] == "main":
+            kb.add(
+                InlineKeyboardButton(
+                    text=template["label"],
+                    callback_data=f"mt:select:{template['template_key']}",
+                )
+            )
+    kb.add(
+        InlineKeyboardButton(
+            text="Сообщения о доступе к группам",
+            callback_data="mt:group",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="◀️ Назад",
+            callback_data="admin_back",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def group_access_templates_keyboard(templates):
+    kb = InlineKeyboardBuilder()
+    for template in templates:
+        if template["section"] == "group_access":
+            kb.add(
+                InlineKeyboardButton(
+                    text=template["label"],
+                    callback_data=f"mt:select:{template['template_key']}",
+                )
+            )
+    kb.add(
+        InlineKeyboardButton(
+            text="◀️ Назад",
+            callback_data="mt:main",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def message_template_editor_keyboard(
+    template_key: str,
+    section: str,
+):
+    kb = InlineKeyboardBuilder()
+    for text, action in (
+        ("Изменить текст", "edit"),
+        ("Предпросмотр", "preview"),
+        ("Восстановить стандартный текст", "restore"),
+    ):
+        kb.add(
+            InlineKeyboardButton(
+                text=text,
+                callback_data=f"mt:{action}:{template_key}",
+            )
+        )
+    kb.add(
+        InlineKeyboardButton(
+            text="◀️ Назад",
+            callback_data=f"mt:back:{section}",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def message_template_review_keyboard(template_key: str, token: str):
+    kb = InlineKeyboardBuilder()
+    for text, action in (
+        ("Сохранить", "save"),
+        ("Редактировать повторно", "again"),
+        ("Отмена", "cancel"),
+    ):
+        kb.add(
+            InlineKeyboardButton(
+                text=text,
+                callback_data=f"mt:{action}:{template_key}:{token}",
+            )
+        )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def message_template_restore_keyboard(template_key: str, token: str):
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="Подтвердить сброс",
+            callback_data=f"mt:restore_confirm:{template_key}:{token}",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="Отмена",
+            callback_data=f"mt:restore_cancel:{template_key}:{token}",
+        )
+    )
     kb.adjust(1)
     return kb.as_markup()
 

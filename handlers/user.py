@@ -6,9 +6,6 @@ from aiogram import F, Router, types
 from aiogram.types import LinkPreviewOptions
 
 from config import (
-    OFFER_URL,
-    PERSONAL_DATA_CONSENT_URL,
-    PRIVACY_POLICY_URL,
     PURCHASE_REMINDER_COOLDOWN_HOURS,
     PURCHASE_REMINDER_DELAY_MINUTES,
     PURCHASE_REMINDER_ENABLED,
@@ -16,7 +13,6 @@ from config import (
 from handlers.handlers_texts import (
     LOCK_EMOJI,
     MONEY_EMOJI,
-    PRODUCT_DESCRIPTION_TEMPLATES,
 )
 from keyboards import (
     start_keyboard,
@@ -48,25 +44,20 @@ from service.free_guide import (
 from service.scheduled_messages_storage import (
     schedule_purchase_reminder,
 )
+from service.message_templates import (
+    legal_notice_html,
+    render_template,
+)
 from service.subscription import is_subscribed
 
 router = Router()
 
 
 def _purchase_agreement_text() -> str:
-    return (
-        'Нажимая кнопку „Перейти к оплате“, вы принимаете условия '
-        f'<a href="{escape(OFFER_URL, quote=True)}">публичной оферты</a> '
-        'и подтверждаете, что ознакомились с '
-        f'<a href="{escape(PERSONAL_DATA_CONSENT_URL, quote=True)}">'
-        'уведомлением об обработке персональных данных в Telegram</a> '
-        'и '
-        f'<a href="{escape(PRIVACY_POLICY_URL, quote=True)}">'
-        'политикой конфиденциальности и обработки персональных данных</a>.'
-    )
+    return legal_notice_html()
 
 
-def _product_description(
+async def _product_description(
     protocol_code: str,
     price_rub: int | None,
     group_titles: dict[str, str],
@@ -124,9 +115,12 @@ def _product_description(
                 f"{MONEY_EMOJI} <b>Стоимость комплекта: "
                 f"{format_amount(price_rub)}</b>"
             )
-        return PRODUCT_DESCRIPTION_TEMPLATES[protocol_code].format(
-            group_section=group_section,
-            price_section=price_section,
+        return await render_template(
+            "product_bundle",
+            {
+                "group_section": group_section,
+                "price_section": price_section,
+            },
         )
 
     group_section = ""
@@ -135,31 +129,23 @@ def _product_description(
             f"{LOCK_EMOJI} Доступ к закрытой группе "
             f"«{escape(group_titles[protocol_code], quote=True)}».\n\n"
         )
-    return PRODUCT_DESCRIPTION_TEMPLATES[protocol_code].format(
-        group_section=group_section,
-        price=format_amount(price_rub),
+    template_key = {
+        "back": "product_back",
+        "shoulders": "product_delts",
+        "arms": "product_arms",
+    }[protocol_code]
+    return await render_template(
+        template_key,
+        {
+            "group_section": group_section,
+            "price": format_amount(price_rub),
+        },
     )
 
 
 @router.message(F.text == "/start")
 async def start(message: types.Message):
-    text = (
-        "Добро пожаловать в <b>SHURA.FITS</b> 🔥\n\n"
-        "Здесь ты можешь приобрести авторские тренировочные протоколы "
-        "для развития:\n\n"
-        "<b>BACK PROTOCOL ✌🏻</b>\n"
-        "<b>DELTS PROTOCOL 🌰</b>\n"
-        '<b>ARMS PROTOCOL <tg-emoji emoji-id="5204160122502263825">'
-        "💪</tg-emoji></b>\n\n"
-        "Это полноценные системы тренировок с продуманной методикой, "
-        "биомеханикой, техникой упражнений и прогрессией нагрузок.\n\n"
-        "А ещё я подготовил для тебя подарок 🎁 — бесплатный гайд лично "
-        "от меня!\n\n"
-        "Чтобы его получить, подпишись на мой <b>ТГ - канал.</b>\n\n"
-        "Рад видеть тебя здесь! Поехали строить тело, которым будешь "
-        "гордиться 🫱🏾‍🫲🏻"
-    )
-
+    text = await render_template("start_message")
     await message.answer(
         text,
         parse_mode="HTML",
@@ -172,7 +158,8 @@ async def buy_protocol(callback: types.CallbackQuery):
     await callback.answer()
 
     await callback.message.answer(
-        "Выбери интересующий интенсив.",
+        await render_template("protocol_selection"),
+        parse_mode="HTML",
         reply_markup=await protocols_keyboard()
     )
 
@@ -229,7 +216,7 @@ async def select_protocol(callback: types.CallbackQuery):
             for item in await list_protocols()
             if item["code"] in INDIVIDUAL_PROTOCOL_CODES
         }
-    description = _product_description(
+    description = await _product_description(
         protocol_code,
         protocol["price_rub"],
         group_titles,
@@ -283,7 +270,8 @@ async def select_protocol(callback: types.CallbackQuery):
 async def show_protocol_menu(callback: types.CallbackQuery):
     await callback.answer()
     await callback.message.answer(
-        "Выбери интересующий интенсив.",
+        await render_template("protocol_selection"),
+        parse_mode="HTML",
         reply_markup=await protocols_keyboard(),
     )
 
@@ -381,11 +369,14 @@ async def start_protocol_payment(callback: types.CallbackQuery):
         return
 
     await callback.message.answer(
-        f"Интенсив: {PROTOCOL_NAMES[protocol_code]}\n"
-        f"Стоимость заказа: {format_protocol_price(order['amount_rub'])}\n\n"
-        f"{_purchase_agreement_text()}\n\n"
-        "Нажми кнопку ниже, чтобы перейти к оплате. Материалы будут выданы "
-        "после серверного подтверждения платежа.",
+        await render_template(
+            "payment_prompt",
+            {
+                "product_name": PROTOCOL_NAMES[protocol_code],
+                "amount": format_protocol_price(order["amount_rub"]),
+                "legal_block": _purchase_agreement_text(),
+            },
+        ),
         parse_mode="HTML",
         link_preview_options=LinkPreviewOptions(is_disabled=True),
         reply_markup=payment_confirmation_keyboard(confirmation_url),
@@ -436,8 +427,8 @@ async def _handle_free_guide_request(callback: types.CallbackQuery) -> None:
     user_id = callback.from_user.id
     if not await is_subscribed(callback.bot, user_id):
         await callback.message.answer(
-            "Чтобы получить бесплатный гайд, подпишись\n"
-            "на мой Telegram-канал.",
+            await render_template("subscription_request"),
+            parse_mode="HTML",
             reply_markup=only_subscribed_keyboard(),
         )
         await callback.answer()
@@ -446,6 +437,11 @@ async def _handle_free_guide_request(callback: types.CallbackQuery) -> None:
     result = await send_free_guide(callback.bot, user_id)
     if result is GuideDeliveryResult.SENT:
         await callback.answer("✅")
+        await callback.message.answer(
+            await render_template("guide_upsell"),
+            parse_mode="HTML",
+            reply_markup=await protocols_keyboard(),
+        )
         return
 
     await callback.message.answer(GUIDE_UNAVAILABLE_TEXT)

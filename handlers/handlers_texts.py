@@ -1,4 +1,4 @@
-"""User-facing product cards and purchase reminder copy."""
+"""Default user-facing message templates."""
 
 PDF_EMOJI = '<tg-emoji emoji-id="5251558986443932784">📄</tg-emoji>'
 FOOD_EMOJI = '<tg-emoji emoji-id="5224224418707820283">🥗</tg-emoji>'
@@ -74,3 +74,213 @@ PURCHASE_REMINDER_TEXT = (
     "но ещё не завершил покупку.\n\n"
     "Если хочешь продолжить оформление, нажми кнопку ниже."
 )
+
+START_MESSAGE = (
+    "Добро пожаловать в <b>SHURA.FITS</b> 🔥\n\n"
+    "Здесь ты можешь приобрести авторские тренировочные протоколы "
+    "для развития:\n\n"
+    "<b>BACK PROTOCOL ✌🏻</b>\n"
+    "<b>DELTS PROTOCOL 🌰</b>\n"
+    '<b>ARMS PROTOCOL <tg-emoji emoji-id="5204160122502263825">'
+    "💪</tg-emoji></b>\n\n"
+    "Это полноценные системы тренировок с продуманной методикой, "
+    "биомеханикой, техникой упражнений и прогрессией нагрузок.\n\n"
+    "А ещё я подготовил для тебя подарок 🎁 — бесплатный гайд лично "
+    "от меня!\n\n"
+    "Чтобы его получить, подпишись на мой <b>ТГ - канал.</b>\n\n"
+    "Рад видеть тебя здесь! Поехали строить тело, которым будешь "
+    "гордиться 🫱🏾‍🫲🏻"
+)
+
+SUBSCRIPTION_REQUEST_TEXT = (
+    "Чтобы получить бесплатный гайд, подпишись\n"
+    "на мой Telegram-канал."
+)
+
+GUIDE_UPSELL_TEXT = (
+    "Теперь у тебя есть всё, чтобы сделать первый шаг 🔥\n\n"
+    "Но если ты хочешь системно прогрессировать,\n"
+    "а не просто тренироваться наугад, я подготовил\n"
+    "для тебя авторские тренировочные протоколы.\n\n"
+    "В них уже продуманы упражнения, техника выполнения,\n"
+    "биомеханика и прогрессия нагрузок.\n\n"
+    "Выбирай свой протокол и начинай двигаться\n"
+    "к результату!"
+)
+
+PROTOCOL_SELECTION_TEXT = "Выбери интересующий интенсив."
+
+PAYMENT_PROMPT_TEXT = (
+    "Интенсив: {product_name}\n"
+    "Стоимость заказа: {amount}\n\n"
+    "{legal_block}\n\n"
+    "Нажми кнопку ниже, чтобы перейти к оплате. Материалы будут выданы "
+    "после серверного подтверждения платежа."
+)
+
+PAYMENT_SUCCESS_TEXT = (
+    "Оплата прошла успешно!\n\n"
+    "К отправке готовы {product_name}."
+)
+
+GROUP_ACCESS_MESSAGE = (
+    "Вам открыт доступ к закрытой группе участников.\n"
+    "Нажмите кнопку ниже, чтобы вступить."
+)
+GROUP_ACCESS_NO_ENTITLEMENT_TEXT = (
+    "У вас пока нет доступа к закрытым группам.\n"
+    "Приобретите тренировочный протокол, чтобы получить доступ."
+)
+GROUP_ACCESS_NOT_CONFIGURED_TEXT = (
+    "Доступ к закрытым группам пока не настроен."
+)
+GROUP_ACCESS_INVITE_ERROR_TEXT = (
+    "Не удалось подготовить ссылку для вступления. Попробуйте позже."
+)
+GROUP_ACCESS_CHECK_ERROR_TEXT = (
+    "Не удалось проверить доступ. Попробуйте позже."
+)
+
+
+MESSAGE_TEMPLATE_DEFINITIONS = {
+    "start_message": {
+        "label": "Стартовое сообщение",
+        "default": START_MESSAGE,
+        "variables": {},
+        "required_variables": (),
+        "section": "main",
+    },
+    "subscription_request": {
+        "label": "Запрос подписки на канал",
+        "default": SUBSCRIPTION_REQUEST_TEXT,
+        "variables": {},
+        "required_variables": (),
+        "section": "main",
+    },
+    "guide_upsell": {
+        "label": "Прогрев после получения гайда",
+        "default": GUIDE_UPSELL_TEXT,
+        "variables": {},
+        "required_variables": (),
+        "section": "main",
+    },
+    "protocol_selection": {
+        "label": "Выбор протокола",
+        "default": PROTOCOL_SELECTION_TEXT,
+        "variables": {},
+        "required_variables": (),
+        "section": "main",
+    },
+    "product_back": {
+        "label": "Описание BACK PROTOCOL",
+        "default": BACK_PRODUCT_DESCRIPTION,
+        "variables": {
+            "price": "Текущая цена протокола.",
+            "group_section": "Название закрытой группы и информация о доступе.",
+        },
+        "required_variables": ("price", "group_section"),
+        "section": "main",
+    },
+    "product_delts": {
+        "label": "Описание DELTS PROTOCOL",
+        "default": DELTS_PRODUCT_DESCRIPTION,
+        "variables": {
+            "price": "Текущая цена протокола.",
+            "group_section": "Название закрытой группы и информация о доступе.",
+        },
+        "required_variables": ("price", "group_section"),
+        "section": "main",
+    },
+    "product_arms": {
+        "label": "Описание ARMS PROTOCOL",
+        "default": ARMS_PRODUCT_DESCRIPTION,
+        "variables": {
+            "price": "Текущая цена протокола.",
+            "group_section": "Название закрытой группы и информация о доступе.",
+        },
+        "required_variables": ("price", "group_section"),
+        "section": "main",
+    },
+    "product_bundle": {
+        "label": "Описание полного комплекта",
+        "default": BUNDLE_PRODUCT_DESCRIPTION,
+        "variables": {
+            "group_section": "Названия групп, доступных покупателю.",
+            "price_section": "Динамические цены комплекта и экономия.",
+        },
+        "required_variables": ("group_section", "price_section"),
+        "section": "main",
+    },
+    "payment_prompt": {
+        "label": "Сообщение перед переходом к оплате",
+        "default": PAYMENT_PROMPT_TEXT,
+        "variables": {
+            "product_name": "Название выбранного протокола.",
+            "amount": "Сумма существующего заказа из payment_orders.",
+            "legal_block": (
+                "Обязательный юридический блок со ссылками из config.py."
+            ),
+        },
+        "required_variables": ("product_name", "amount", "legal_block"),
+        "section": "main",
+    },
+    "purchase_reminder": {
+        "label": "Напоминание о незавершённой покупке",
+        "default": PURCHASE_REMINDER_TEXT,
+        "variables": {
+            "product_name": "Название выбранного протокола.",
+        },
+        "required_variables": ("product_name",),
+        "section": "main",
+    },
+    "payment_success": {
+        "label": "Сообщение об успешной оплате",
+        "default": PAYMENT_SUCCESS_TEXT,
+        "variables": {
+            "product_name": (
+                "Приобретённый протокол или список протоколов комплекта."
+            ),
+        },
+        "required_variables": ("product_name",),
+        "section": "main",
+    },
+    "group_access_success": {
+        "label": "Доступ к группам: ссылка на вступление",
+        "default": GROUP_ACCESS_MESSAGE,
+        "variables": {
+            "group_name": (
+                "Актуальное название группы или групп, доступных пользователю."
+            ),
+        },
+        "required_variables": (),
+        "section": "group_access",
+    },
+    "group_access_no_entitlement": {
+        "label": "Доступ к группам: нет покупки",
+        "default": GROUP_ACCESS_NO_ENTITLEMENT_TEXT,
+        "variables": {},
+        "required_variables": (),
+        "section": "group_access",
+    },
+    "group_access_not_configured": {
+        "label": "Доступ к группам: группы не настроены",
+        "default": GROUP_ACCESS_NOT_CONFIGURED_TEXT,
+        "variables": {},
+        "required_variables": (),
+        "section": "group_access",
+    },
+    "group_access_invite_error": {
+        "label": "Доступ к группам: ошибка ссылки",
+        "default": GROUP_ACCESS_INVITE_ERROR_TEXT,
+        "variables": {},
+        "required_variables": (),
+        "section": "group_access",
+    },
+    "group_access_check_error": {
+        "label": "Доступ к группам: ошибка проверки",
+        "default": GROUP_ACCESS_CHECK_ERROR_TEXT,
+        "variables": {},
+        "required_variables": (),
+        "section": "group_access",
+    },
+}

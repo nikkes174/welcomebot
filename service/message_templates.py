@@ -1,0 +1,495 @@
+"""Persistent, validated user-facing message templates."""
+
+import asyncio
+import logging
+import os
+import re
+import sqlite3
+from datetime import datetime, timezone
+from html import escape
+from html.parser import HTMLParser
+from string import Formatter
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+from config import (
+    OFFER_URL,
+    PERSONAL_DATA_CONSENT_URL,
+    PRIVACY_POLICY_URL,
+    PROTOCOL_DB_PATH,
+)
+from handlers.handlers_texts import MESSAGE_TEMPLATE_DEFINITIONS
+
+
+logger = logging.getLogger(__name__)
+MAX_TEMPLATE_LENGTH = 4096
+HTML_VARIABLES = frozenset(
+    {"group_section", "price_section", "legal_block"}
+)
+_ALLOWED_TAGS = frozenset(
+    {
+        "a",
+        "blockquote",
+        "b",
+        "code",
+        "i",
+        "pre",
+        "s",
+        "tg-emoji",
+        "tg-spoiler",
+        "u",
+    }
+)
+
+
+def _database_path() -> str:
+    return os.path.abspath(os.getenv("PROTOCOL_DB_PATH", PROTOCOL_DB_PATH))
+
+
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _with_connection(operation):
+    database_path = _database_path()
+    os.makedirs(os.path.dirname(database_path), exist_ok=True)
+    connection = sqlite3.connect(
+        database_path,
+        timeout=30,
+        isolation_level=None,
+    )
+    connection.row_factory = sqlite3.Row
+    try:
+        return operation(connection)
+    finally:
+        connection.close()
+
+
+class _HTMLTemplateValidator(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        if tag not in _ALLOWED_TAGS:
+            raise ValueError(f"Неподдерживаемый HTML-тег: <{tag}>.")
+
+        attributes = dict(attrs)
+        if len(attributes) != len(attrs):
+            raise ValueError(f"Повторный атрибут в теге <{tag}>.")
+
+        if tag == "a":
+            if set(attributes) != {"href"} or not attributes["href"]:
+                raise ValueError("Для ссылки требуется единственный атрибут href.")
+            if urlsplit(attributes["href"]).scheme.lower() not in {
+                "http",
+                "https",
+                "mailto",
+                "tel",
+                "tg",
+            }:
+                raise ValueError("В ссылке используется недопустимая схема.")
+        elif tag == "tg-emoji":
+            emoji_id = attributes.get("emoji-id")
+            if (
+                set(attributes) != {"emoji-id"}
+                or emoji_id is None
+                or not re.fullmatch(r"[0-9]+", emoji_id)
+            ):
+                raise ValueError(
+                    "Для Premium-эмодзи требуется корректный emoji-id."
+                )
+        elif tag == "blockquote":
+            if attributes not in ({}, {"expandable": None}):
+                raise ValueError(
+                    "Для цитаты доступен только атрибут expandable."
+                )
+        elif tag == "code":
+            if attributes:
+                class_name = attributes.get("class")
+                if (
+                    set(attributes) != {"class"}
+                    or class_name is None
+                    or not re.fullmatch(r"language-[a-zA-Z0-9_+-]+", class_name)
+                ):
+                    raise ValueError(
+                        "Для моноширинного текста недопустимы атрибуты."
+                    )
+        elif attributes:
+            raise ValueError(f"У тега <{tag}> нет допустимых атрибутов.")
+
+        self.stack.append(tag)
+
+    def handle_endtag(self, tag: str):
+        if not self.stack or self.stack[-1] != tag:
+            raise ValueError(f"Нарушена вложенность HTML-тега </{tag}>.")
+        self.stack.pop()
+
+    def handle_startendtag(
+        self,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+    ):
+        raise ValueError(f"Самозакрывающийся тег <{tag}/> не поддерживается.")
+
+    def finish(self) -> None:
+        self.close()
+        if self.stack:
+            raise ValueError(
+                f"Не закрыт HTML-тег <{self.stack[-1]}>."
+            )
+
+
+def _definition(template_key: str) -> dict[str, Any]:
+    definition = MESSAGE_TEMPLATE_DEFINITIONS.get(template_key)
+    if definition is None:
+        raise ValueError("Неизвестный шаблон сообщения.")
+    return definition
+
+
+def _validate_html(content_html: str) -> None:
+    parser = _HTMLTemplateValidator()
+    try:
+        parser.feed(content_html)
+        parser.finish()
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError("Не удалось разобрать HTML-разметку.") from error
+
+
+def validate_template(template_key: str, content_html: str) -> set[str]:
+    definition = _definition(template_key)
+    if not isinstance(content_html, str) or not content_html.strip():
+        raise ValueError("Текст шаблона не должен быть пустым.")
+    if len(content_html) > MAX_TEMPLATE_LENGTH:
+        raise ValueError(
+            f"Текст шаблона не должен превышать {MAX_TEMPLATE_LENGTH} символов."
+        )
+
+    allowed_variables = definition["variables"]
+    found_variables: set[str] = set()
+    try:
+        parsed_fields = Formatter().parse(content_html)
+        for _, field_name, format_spec, conversion in parsed_fields:
+            if field_name is None:
+                continue
+            if (
+                not field_name
+                or field_name not in allowed_variables
+                or "." in field_name
+                or "[" in field_name
+                or "]" in field_name
+            ):
+                raise ValueError(
+                    f"Неизвестная переменная {{{field_name}}}."
+                )
+            if format_spec or conversion:
+                raise ValueError(
+                    f"Для переменной {{{field_name}}} нельзя задавать "
+                    "формат или преобразование."
+                )
+            found_variables.add(field_name)
+    except ValueError:
+        raise
+    except (IndexError, KeyError) as error:
+        raise ValueError("Некорректные фигурные скобки в шаблоне.") from error
+
+    missing = set(definition["required_variables"]) - found_variables
+    if missing:
+        missing_text = ", ".join(f"{{{name}}}" for name in sorted(missing))
+        raise ValueError(
+            f"Нужно сохранить обязательные переменные: {missing_text}."
+        )
+
+    _validate_html(content_html)
+    return found_variables
+
+
+def message_to_html(message: Any) -> str:
+    """Convert Telegram text entities to HTML, preserving UTF-16 offsets."""
+    text = getattr(message, "text", None)
+    if not isinstance(text, str):
+        raise ValueError("Отправь новое содержимое обычным текстовым сообщением.")
+
+    html_text = getattr(message, "html_text", None)
+    if isinstance(html_text, str):
+        return html_text
+
+    # This fallback is for lightweight test doubles; aiogram 3.25+ uses
+    # HtmlDecoration, including custom_emoji entities and UTF-16 offsets.
+    return escape(text, quote=False)
+
+
+def legal_notice_html() -> str:
+    return (
+        'Нажимая кнопку „Перейти к оплате“, вы принимаете условия '
+        f'<a href="{escape(OFFER_URL, quote=True)}">публичной оферты</a> '
+        "и подтверждаете, что ознакомились с "
+        f'<a href="{escape(PERSONAL_DATA_CONSENT_URL, quote=True)}">'
+        "уведомлением об обработке персональных данных в Telegram</a> "
+        "и "
+        f'<a href="{escape(PRIVACY_POLICY_URL, quote=True)}">'
+        "политикой конфиденциальности и обработки персональных данных</a>."
+    )
+
+
+async def initialize_message_templates_storage() -> None:
+    for template_key, definition in MESSAGE_TEMPLATE_DEFINITIONS.items():
+        validate_template(template_key, definition["default"])
+
+    def operation(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS message_templates (
+                template_key TEXT PRIMARY KEY,
+                content_html TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                updated_by INTEGER
+            )
+            """
+        )
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            now = _timestamp()
+            for template_key, definition in MESSAGE_TEMPLATE_DEFINITIONS.items():
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO message_templates (
+                        template_key, content_html, updated_at, updated_by
+                    )
+                    VALUES (?, ?, ?, NULL)
+                    """,
+                    (template_key, definition["default"], now),
+                )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+    await asyncio.to_thread(_with_connection, operation)
+
+
+def _row_to_template(row: sqlite3.Row | None, template_key: str) -> dict[str, Any]:
+    definition = _definition(template_key)
+    if row is None:
+        return {
+            "template_key": template_key,
+            "content_html": definition["default"],
+            "updated_at": None,
+            "updated_by": None,
+            "is_custom": False,
+        }
+
+    content_html = row["content_html"]
+    try:
+        validate_template(template_key, content_html)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid saved message template %s",
+            template_key,
+        )
+        content_html = definition["default"]
+        return {
+            "template_key": template_key,
+            "content_html": content_html,
+            "updated_at": None,
+            "updated_by": None,
+            "is_custom": False,
+        }
+
+    return {
+        "template_key": template_key,
+        "content_html": content_html,
+        "updated_at": row["updated_at"],
+        "updated_by": row["updated_by"],
+        "is_custom": content_html != definition["default"],
+    }
+
+
+async def get_template_info(template_key: str) -> dict[str, Any]:
+    _definition(template_key)
+
+    def operation(connection: sqlite3.Connection):
+        row = connection.execute(
+            """
+            SELECT template_key, content_html, updated_at, updated_by
+            FROM message_templates
+            WHERE template_key = ?
+            """,
+            (template_key,),
+        ).fetchone()
+        return _row_to_template(row, template_key)
+
+    try:
+        return await asyncio.to_thread(_with_connection, operation)
+    except sqlite3.OperationalError as error:
+        if "no such table" not in str(error).lower():
+            raise
+        return _row_to_template(None, template_key)
+
+
+async def get_template(template_key: str) -> str:
+    return (await get_template_info(template_key))["content_html"]
+
+
+async def list_templates() -> list[dict[str, Any]]:
+    def operation(connection: sqlite3.Connection):
+        rows = connection.execute(
+            """
+            SELECT template_key, content_html, updated_at, updated_by
+            FROM message_templates
+            """
+        ).fetchall()
+        rows_by_key = {row["template_key"]: row for row in rows}
+        return [
+            {
+                **definition,
+                **_row_to_template(
+                    rows_by_key.get(template_key),
+                    template_key,
+                ),
+            }
+            for template_key, definition in MESSAGE_TEMPLATE_DEFINITIONS.items()
+        ]
+
+    try:
+        return await asyncio.to_thread(_with_connection, operation)
+    except sqlite3.OperationalError as error:
+        if "no such table" not in str(error).lower():
+            raise
+        return [
+            {
+                **definition,
+                **_row_to_template(None, template_key),
+            }
+            for template_key, definition in MESSAGE_TEMPLATE_DEFINITIONS.items()
+        ]
+
+
+async def save_template(
+    template_key: str,
+    content_html: str,
+    updated_by: int,
+) -> dict[str, Any]:
+    if type(updated_by) is not int or updated_by <= 0:
+        raise ValueError("Некорректный Telegram ID администратора.")
+    validate_template(template_key, content_html)
+
+    def operation(connection: sqlite3.Connection) -> dict[str, Any]:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute(
+                """
+                INSERT INTO message_templates (
+                    template_key, content_html, updated_at, updated_by
+                )
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(template_key) DO UPDATE SET
+                    content_html = excluded.content_html,
+                    updated_at = excluded.updated_at,
+                    updated_by = excluded.updated_by
+                """,
+                (template_key, content_html, _timestamp(), updated_by),
+            )
+            row = connection.execute(
+                """
+                SELECT template_key, content_html, updated_at, updated_by
+                FROM message_templates
+                WHERE template_key = ?
+                """,
+                (template_key,),
+            ).fetchone()
+            connection.commit()
+            return _row_to_template(row, template_key)
+        except Exception:
+            connection.rollback()
+            raise
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def restore_default_template(
+    template_key: str,
+    updated_by: int,
+) -> dict[str, Any]:
+    definition = _definition(template_key)
+    return await save_template(
+        template_key,
+        definition["default"],
+        updated_by,
+    )
+
+
+def sample_template_values(template_key: str) -> dict[str, str]:
+    definition = _definition(template_key)
+    samples = {
+        "price": "1 590 ₽",
+        "group_section": (
+            "🔒 Доступ к закрытой группе «BACK Club».\n\n"
+        ),
+        "price_section": (
+            "Обычная стоимость: <s>3 000 ₽</s>\n\n"
+            "💰 <b>Стоимость комплекта: 2 500 ₽</b>\n\n"
+            "<b>🔥 Твоя экономия: 500 ₽</b>"
+        ),
+        "product_name": "BACK PROTOCOL",
+        "amount": "1 590 ₽",
+        "group_name": "BACK PROTOCOL",
+        "legal_block": legal_notice_html(),
+    }
+    return {
+        name: samples[name]
+        for name in definition["variables"]
+    }
+
+
+def render_template_content(
+    template_key: str,
+    content_html: str,
+    values: Mapping[str, object] | None = None,
+) -> str:
+    found_variables = validate_template(template_key, content_html)
+    definition = _definition(template_key)
+    values = dict(values or {})
+    unexpected = set(values) - set(definition["variables"])
+    if unexpected:
+        raise ValueError(
+            f"Переменная не поддерживается шаблоном: "
+            f"{', '.join(sorted(unexpected))}."
+        )
+    missing = found_variables - set(values)
+    if missing:
+        raise ValueError(
+            f"Не передано значение переменной: "
+            f"{', '.join(sorted(missing))}."
+        )
+
+    escaped_values = {
+        name: (
+            str(value)
+            if name in HTML_VARIABLES
+            else escape(str(value), quote=True)
+        )
+        for name, value in values.items()
+    }
+    try:
+        rendered = content_html.format_map(escaped_values)
+    except (KeyError, ValueError) as error:
+        raise ValueError("Не удалось подставить данные в шаблон.") from error
+    if len(rendered) > MAX_TEMPLATE_LENGTH:
+        raise ValueError(
+            "После подстановки данных сообщение превышает лимит Telegram."
+        )
+    return rendered
+
+
+async def render_template(
+    template_key: str,
+    values: Mapping[str, object] | None = None,
+) -> str:
+    return render_template_content(
+        template_key,
+        await get_template(template_key),
+        values,
+    )

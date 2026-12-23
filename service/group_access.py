@@ -12,8 +12,10 @@ from config import (
     GROUP_BACK_ID,
     GROUP_SHOULDERS_ID,
 )
+from handlers.handlers_texts import GROUP_ACCESS_MESSAGE
 from keyboards import group_invite_keyboard
 from service import payment_storage
+from service.message_templates import render_template
 from service.protocol_storage import INDIVIDUAL_PROTOCOL_CODES, PROTOCOL_NAMES
 
 
@@ -22,10 +24,6 @@ GROUP_CHAT_IDS = {
     "shoulders": GROUP_SHOULDERS_ID,
     "arms": GROUP_ARMS_ID,
 }
-GROUP_ACCESS_MESSAGE = (
-    "Вам открыт доступ к закрытой группе участников.\n"
-    "Нажмите кнопку ниже, чтобы вступить."
-)
 INVITE_LINK_INVALID_MARKERS = (
     "invite_hash_invalid",
     "invite_hash_expired",
@@ -263,7 +261,15 @@ async def send_group_access_message(bot: Bot, user_id: int) -> bool:
             return False
         await bot.send_message(
             chat_id=user_id,
-            text=GROUP_ACCESS_MESSAGE,
+            text=await render_template(
+                "group_access_success",
+                {
+                    "group_name": ", ".join(
+                        group["name"] for group in groups
+                    )
+                },
+            ),
+            parse_mode="HTML",
             reply_markup=group_invite_keyboard(groups),
         )
         return True

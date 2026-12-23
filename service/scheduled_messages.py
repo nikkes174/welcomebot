@@ -3,7 +3,6 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from html import escape
 from typing import Optional
 
 from aiogram import Bot
@@ -13,9 +12,9 @@ from config import (
     PURCHASE_REMINDER_CHECK_INTERVAL_SECONDS,
     PURCHASE_REMINDER_ENABLED,
 )
-from handlers.handlers_texts import PURCHASE_REMINDER_TEXT
 from keyboards import purchase_reminder_keyboard
 from service import payment_storage
+from service.message_templates import render_template
 from service.payment import payment_service
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
@@ -262,8 +261,9 @@ class ScheduledMessageProcessor:
             return None
 
         return (
-            PURCHASE_REMINDER_TEXT.format(
-                product_name=escape(PROTOCOL_NAMES[protocol_code]),
+            await render_template(
+                "purchase_reminder",
+                {"product_name": PROTOCOL_NAMES[protocol_code]},
             ),
             purchase_reminder_keyboard(protocol_code),
         )
