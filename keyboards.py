@@ -264,6 +264,7 @@ def message_template_editor_keyboard(
     kb = InlineKeyboardBuilder()
     for text, action in (
         ("Изменить текст", "edit"),
+        ("Получить текст для редактирования", "copy"),
         ("Предпросмотр", "preview"),
         ("Восстановить стандартный текст", "restore"),
     ):

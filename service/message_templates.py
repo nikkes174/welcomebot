@@ -40,6 +40,7 @@ _ALLOWED_TAGS = frozenset(
         "u",
     }
 )
+_TEMPLATE_VARIABLE_IN_ATTRIBUTE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 
 
 def _database_path() -> str:
@@ -69,6 +70,7 @@ class _HTMLTemplateValidator(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.stack: list[str] = []
+        self.text_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
         if tag not in _ALLOWED_TAGS:
@@ -77,6 +79,14 @@ class _HTMLTemplateValidator(HTMLParser):
         attributes = dict(attrs)
         if len(attributes) != len(attrs):
             raise ValueError(f"Повторный атрибут в теге <{tag}>.")
+        if any(
+            value and _TEMPLATE_VARIABLE_IN_ATTRIBUTE.search(value)
+            for _, value in attrs
+        ):
+            raise ValueError(
+                "Переменные должны находиться в видимом тексте, "
+                "а не в HTML-атрибутах."
+            )
 
         if tag == "a":
             if set(attributes) != {"href"} or not attributes["href"]:
@@ -120,6 +130,9 @@ class _HTMLTemplateValidator(HTMLParser):
 
         self.stack.append(tag)
 
+    def handle_data(self, data: str) -> None:
+        self.text_parts.append(data)
+
     def handle_endtag(self, tag: str):
         if not self.stack or self.stack[-1] != tag:
             raise ValueError(f"Нарушена вложенность HTML-тега </{tag}>.")
@@ -147,7 +160,7 @@ def _definition(template_key: str) -> dict[str, Any]:
     return definition
 
 
-def _validate_html(content_html: str) -> None:
+def _validate_html(content_html: str) -> int:
     parser = _HTMLTemplateValidator()
     try:
         parser.feed(content_html)
@@ -156,6 +169,8 @@ def _validate_html(content_html: str) -> None:
         raise
     except Exception as error:
         raise ValueError("Не удалось разобрать HTML-разметку.") from error
+    visible_text = "".join(parser.text_parts)
+    return len(visible_text.encode("utf-16-le")) // 2
 
 
 def validate_template(template_key: str, content_html: str) -> set[str]:
@@ -202,7 +217,10 @@ def validate_template(template_key: str, content_html: str) -> set[str]:
             f"Нужно сохранить обязательные переменные: {missing_text}."
         )
 
-    _validate_html(content_html)
+    if _validate_html(content_html) > MAX_TEMPLATE_LENGTH:
+        raise ValueError(
+            "Исходный текст превышает лимит Telegram после разбора HTML."
+        )
     return found_variables
 
 
@@ -477,19 +495,40 @@ def render_template_content(
         rendered = content_html.format_map(escaped_values)
     except (KeyError, ValueError) as error:
         raise ValueError("Не удалось подставить данные в шаблон.") from error
-    if len(rendered) > MAX_TEMPLATE_LENGTH:
+    visible_length = _validate_html(rendered)
+    if visible_length > MAX_TEMPLATE_LENGTH:
         raise ValueError(
             "После подстановки данных сообщение превышает лимит Telegram."
         )
     return rendered
 
 
+def render_default_template(
+    template_key: str,
+    values: Mapping[str, object] | None = None,
+) -> str:
+    definition = _definition(template_key)
+    return render_template_content(
+        template_key,
+        definition["default"],
+        values,
+    )
+
+
 async def render_template(
     template_key: str,
     values: Mapping[str, object] | None = None,
 ) -> str:
-    return render_template_content(
-        template_key,
-        await get_template(template_key),
-        values,
-    )
+    _definition(template_key)
+    try:
+        return render_template_content(
+            template_key,
+            await get_template(template_key),
+            values,
+        )
+    except Exception:
+        logger.exception(
+            "Could not render editable message template %s; using default",
+            template_key,
+        )
+        return render_default_template(template_key, values)

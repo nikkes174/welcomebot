@@ -9,11 +9,15 @@ from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+)
 
 from service import payment_storage
 from service.group_access import send_group_access_message
-from service.message_templates import render_template
+from service.message_templates import render_default_template, render_template
 from service.protocol_materials import (
     deduplicate_pending_bundle_items,
     resolve_bundle_materials,
@@ -38,19 +42,39 @@ PAYMENT_CHECK_INTERVAL = 15
 RECOVERY_INTERVAL = 30
 
 
-async def delivery_success_text(protocol_code: str) -> str:
-    if protocol_code == "all":
-        product_name = (
-            f"интенсивы {PROTOCOL_NAMES['back']}, "
-            f"{PROTOCOL_NAMES['shoulders']} и {PROTOCOL_NAMES['arms']}"
+def _is_template_parse_error(error: TelegramBadRequest) -> bool:
+    message = str(error).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "can't parse entities",
+            "can't find end of the entity",
+            "can't find end tag",
+            "unsupported start tag",
+            "unexpected end tag",
         )
-    else:
-        product_name = (
+    )
+
+
+def _delivery_success_values(protocol_code: str) -> dict[str, str]:
+    if protocol_code == "all":
+        return {
+            "product_name": (
+                f"интенсивы {PROTOCOL_NAMES['back']}, "
+                f"{PROTOCOL_NAMES['shoulders']} и {PROTOCOL_NAMES['arms']}"
+            )
+        }
+    return {
+        "product_name": (
             f"материалы интенсива «{PROTOCOL_NAMES[protocol_code]}»"
         )
+    }
+
+
+async def delivery_success_text(protocol_code: str) -> str:
     return await render_template(
         "payment_success",
-        {"product_name": product_name},
+        _delivery_success_values(protocol_code),
     )
 
 
@@ -786,16 +810,47 @@ class PaymentService:
 
             try:
                 if not delivery["notice_sent"]:
-                    success_text = await delivery_success_text(
+                    success_values = _delivery_success_values(
                         delivery["protocol_code"]
                     )
-                    await self._send_with_retries(
-                        lambda: self._active_bot.send_message(
-                            delivery["user_id"],
-                            success_text,
-                            parse_mode="HTML",
-                        )
+                    default_text = render_default_template(
+                        "payment_success",
+                        success_values,
                     )
+                    try:
+                        success_text = await delivery_success_text(
+                            delivery["protocol_code"]
+                        )
+                    except Exception:
+                        logging.exception(
+                            "Could not render payment-success template; "
+                            "using the default message"
+                        )
+                        success_text = default_text
+
+                    async def send_success_notice(text: str) -> None:
+                        await self._send_with_retries(
+                            lambda: self._active_bot.send_message(
+                                delivery["user_id"],
+                                text,
+                                parse_mode="HTML",
+                            )
+                        )
+
+                    try:
+                        await send_success_notice(success_text)
+                    except TelegramBadRequest as error:
+                        if (
+                            success_text == default_text
+                            or not _is_template_parse_error(error)
+                        ):
+                            raise
+                        logging.warning(
+                            "Telegram rejected the customized "
+                            "payment-success template; retrying the default"
+                        )
+                        await send_success_notice(default_text)
+
                     await payment_storage.mark_delivery_notice_sent(
                         delivery_id
                     )

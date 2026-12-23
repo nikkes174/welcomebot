@@ -7,6 +7,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendMessage
+
 from service import payment_storage
 from service.payment import (
     PaymentAlreadyPurchased,
@@ -15,6 +18,11 @@ from service.payment import (
     delivery_success_text,
 )
 from service.protocol_materials import deduplicate_bundle_items
+from service.message_templates import (
+    initialize_message_templates_storage,
+    render_default_template,
+    save_template,
+)
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     PROTOCOL_NAMES,
@@ -885,6 +893,97 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             bot.send_document.assert_awaited_once()
         finally:
             await restarted_service.stop()
+
+    async def test_invalid_payment_success_template_falls_back_before_delivery(
+        self,
+    ):
+        await replace_protocol_materials(
+            "back",
+            [
+                {
+                    "type": "document",
+                    "file_id": "fallback-payment-file",
+                    "caption": "",
+                    "caption_entities": [],
+                }
+            ],
+        )
+        order = await self.service.create_payment(701, "back")
+        bot = fake_bot()
+
+        with patch(
+            "service.payment.render_template",
+            new=AsyncMock(side_effect=ValueError("invalid template")),
+        ):
+            await self._pay_order(order, bot=bot)
+            await self._wait_for_jobs()
+
+        self.assertEqual(
+            bot.send_message.await_args_list[0].args[1],
+            render_default_template(
+                "payment_success",
+                {
+                    "product_name": (
+                        f"материалы интенсива «{PROTOCOL_NAMES['back']}»"
+                    )
+                },
+            ),
+        )
+        bot.send_document.assert_awaited_once()
+        saved_order = await payment_storage.get_order(order["order_id"])
+        self.assertEqual(saved_order["delivery_status"], "completed")
+
+    async def test_telegram_template_parse_error_retries_default_notice(self):
+        await initialize_message_templates_storage()
+        await save_template(
+            "payment_success",
+            "<b>Личный текст: {product_name}</b>",
+            updated_by=1001,
+        )
+        await replace_protocol_materials(
+            "back",
+            [
+                {
+                    "type": "document",
+                    "file_id": "send-fallback-payment-file",
+                    "caption": "",
+                    "caption_entities": [],
+                }
+            ],
+        )
+        order = await self.service.create_payment(702, "back")
+        bot = fake_bot()
+        bot.send_message.side_effect = [
+            TelegramBadRequest(
+                method=SendMessage(chat_id=702, text="custom"),
+                message="can't parse entities",
+            ),
+            None,
+        ]
+
+        await self._pay_order(order, bot=bot)
+        await self._wait_for_jobs()
+
+        self.assertEqual(bot.send_message.await_count, 2)
+        self.assertEqual(
+            bot.send_message.await_args_list[0].args[1],
+            "<b>Личный текст: "
+            f"материалы интенсива «{PROTOCOL_NAMES['back']}»</b>",
+        )
+        self.assertEqual(
+            bot.send_message.await_args_list[1].args[1],
+            render_default_template(
+                "payment_success",
+                {
+                    "product_name": (
+                        f"материалы интенсива «{PROTOCOL_NAMES['back']}»"
+                    )
+                },
+            ),
+        )
+        bot.send_document.assert_awaited_once()
+        saved_order = await payment_storage.get_order(order["order_id"])
+        self.assertEqual(saved_order["delivery_status"], "completed")
 
     async def _wait_for_service_tasks(self, service):
         for _ in range(10):

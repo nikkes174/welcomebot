@@ -17,7 +17,9 @@ from service.message_templates import (
     initialize_message_templates_storage,
     list_templates,
     message_to_html,
+    render_default_template,
     render_template,
+    render_template_content,
     restore_default_template,
     save_template,
     validate_template,
@@ -206,6 +208,45 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Нарушена вложенность"):
             validate_template("guide_upsell", "<b>текст</i>")
 
+    async def test_rendering_uses_default_when_custom_template_cannot_render(self):
+        malformed_custom_template = "<b>{unknown}</b>"
+        with (
+            patch(
+                "service.message_templates.get_template",
+                new=AsyncMock(return_value=malformed_custom_template),
+            ),
+            self.assertLogs("service.message_templates", level="ERROR"),
+        ):
+            rendered = await render_template("guide_upsell")
+
+        self.assertEqual(
+            rendered,
+            MESSAGE_TEMPLATE_DEFINITIONS["guide_upsell"]["default"],
+        )
+
+    async def test_final_rendered_html_is_validated_and_length_checked(self):
+        with self.assertRaisesRegex(ValueError, "Не закрыт HTML-тег"):
+            render_template_content(
+                "product_back",
+                "{group_section}{price}",
+                {"group_section": "<b>без закрытия", "price": "1 ₽"},
+            )
+
+        with self.assertRaisesRegex(ValueError, "превышает лимит Telegram"):
+            render_template_content(
+                "payment_success",
+                "{product_name}",
+                {"product_name": "🔥" * 2049},
+            )
+
+    async def test_required_variables_cannot_be_placed_in_html_attributes(self):
+        with self.assertRaisesRegex(ValueError, "HTML-атрибутах"):
+            validate_template(
+                "payment_prompt",
+                '<a href="{product_name}">Интенсив</a>'
+                "\n{amount}\n{legal_block}",
+            )
+
     def test_aiogram_html_text_preserves_premium_and_nested_entities(self):
         text = (
             "Bold italic underline strike spoiler link\n"
@@ -391,6 +432,51 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
                 ],
             )
 
+    async def test_copy_action_sends_raw_template_without_sample_values(self):
+        template_key = "product_back"
+        content_html = (
+            '<b>Цена: {price}</b>\n'
+            "{group_section}\n"
+            '<a href="https://example.com/?a=1&amp;b=2">Ссылка</a> '
+            '<tg-emoji emoji-id="5368324170671202286">😎</tg-emoji>'
+        )
+        await save_template(template_key, content_html, 1001)
+
+        editor_callback = fake_callback(f"mt:select:{template_key}")
+        callback = fake_callback(f"mt:copy:{template_key}")
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.select_message_template(
+                editor_callback,
+                MemoryState(),
+            )
+            await admin_handlers.copy_message_template(
+                callback,
+                MemoryState(),
+            )
+
+        editor_labels = [
+            button.text
+            for row in editor_callback.message.answer.await_args.kwargs[
+                "reply_markup"
+            ].inline_keyboard
+            for button in row
+        ]
+        self.assertIn("Получить текст для редактирования", editor_labels)
+        callback.answer.assert_awaited_once_with()
+        self.assertEqual(
+            callback.message.answer.await_args.args[0],
+            content_html,
+        )
+        self.assertEqual(
+            callback.message.answer.await_args.kwargs["parse_mode"],
+            "HTML",
+        )
+        self.assertIn("{price}", callback.message.answer.await_args.args[0])
+        self.assertIn(
+            "{group_section}",
+            callback.message.answer.await_args.args[0],
+        )
+
     async def test_cancel_edit_keeps_previous_version(self):
         old_text = "Старая пользовательская версия"
         await save_template("guide_upsell", old_text, 1001)
@@ -538,6 +624,136 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
         )
         callback.answer.assert_awaited_once()
         self.assertTrue(callback.answer.await_args.kwargs["show_alert"])
+
+    async def test_template_editor_cannot_replace_another_template_session(self):
+        state = MemoryState(
+            AdminMessageTemplateState.waiting_for_text.state,
+            {
+                "template_key": "guide_upsell",
+                "session_token": "active-session",
+            },
+        )
+        callback = fake_callback("mt:edit:payment_success")
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.edit_message_template(callback, state)
+
+        self.assertEqual(
+            state.current_state,
+            AdminMessageTemplateState.waiting_for_text.state,
+        )
+        self.assertEqual(
+            await state.get_data(),
+            {
+                "template_key": "guide_upsell",
+                "session_token": "active-session",
+            },
+        )
+        self.assertTrue(callback.answer.await_args.kwargs["show_alert"])
+
+    async def test_other_admin_operations_do_not_clear_template_session(self):
+        operations = (
+            (
+                "admin_protocol_upload:back",
+                admin_handlers.start_protocol_upload,
+                {},
+            ),
+            (
+                "admin_upload",
+                admin_handlers.admin_upload,
+                {},
+            ),
+            (
+                "admin_protocol_price:back",
+                admin_handlers.start_protocol_price,
+                {
+                    "get_protocol": AsyncMock(
+                        return_value={"price_rub": 1000}
+                    )
+                },
+            ),
+        )
+        for callback_data, handler, patches in operations:
+            with self.subTest(callback_data=callback_data):
+                state = MemoryState(
+                    AdminMessageTemplateState.reviewing_text.state,
+                    {
+                        "template_key": "guide_upsell",
+                        "candidate_html": "Черновик",
+                        "session_token": "active-session",
+                    },
+                )
+                callback = fake_callback(callback_data)
+                with patch.object(admin_handlers, "ADMINS", [1001]):
+                    if patches:
+                        with patch.object(
+                            admin_handlers,
+                            "get_protocol",
+                            patches["get_protocol"],
+                        ):
+                            await handler(callback, state)
+                    else:
+                        await handler(callback, state)
+
+                self.assertEqual(
+                    state.current_state,
+                    AdminMessageTemplateState.reviewing_text.state,
+                )
+                self.assertEqual(
+                    await state.get_data(),
+                    {
+                        "template_key": "guide_upsell",
+                        "candidate_html": "Черновик",
+                        "session_token": "active-session",
+                    },
+                )
+                self.assertTrue(callback.answer.await_args.kwargs["show_alert"])
+
+    async def test_async_text_processing_rechecks_template_and_token(self):
+        original_definition = admin_handlers._message_template_definition
+        for changed_data in (
+            {
+                "template_key": "payment_success",
+                "session_token": "original-session",
+            },
+            {
+                "template_key": "guide_upsell",
+                "session_token": "new-session",
+            },
+        ):
+            with self.subTest(changed_data=changed_data):
+                state = MemoryState(
+                    AdminMessageTemplateState.waiting_for_text.state,
+                    {
+                        "template_key": "guide_upsell",
+                        "session_token": "original-session",
+                    },
+                )
+                message = fake_message(text="Не сохранять в новой сессии")
+
+                async def switch_session(template_key):
+                    template = await original_definition(template_key)
+                    await state.update_data(**changed_data)
+                    return template
+
+                with (
+                    patch.object(
+                        admin_handlers,
+                        "ADMINS",
+                        [1001],
+                    ),
+                    patch.object(
+                        admin_handlers,
+                        "_message_template_definition",
+                        side_effect=switch_session,
+                    ),
+                ):
+                    await admin_handlers.receive_message_template_text(
+                        message,
+                        state,
+                    )
+
+                self.assertEqual(await state.get_data(), changed_data)
+                message.answer.assert_not_awaited()
 
     async def test_cancel_command_clears_template_fsm_without_saving(self):
         state = MemoryState(

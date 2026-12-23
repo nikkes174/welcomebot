@@ -72,6 +72,16 @@ upload_locks = defaultdict(asyncio.Lock)
 upload_save_tasks: dict[str, asyncio.Task] = {}
 ALBUM_QUIET_SECONDS = 1.2
 ALBUM_MAX_WAIT_SECONDS = 8
+MESSAGE_TEMPLATE_SESSION_STATES = frozenset(
+    {
+        AdminMessageTemplateState.waiting_for_text.state,
+        AdminMessageTemplateState.reviewing_text.state,
+        AdminMessageTemplateState.confirming_restore.state,
+    }
+)
+MESSAGE_TEMPLATE_SESSION_CONFLICT = (
+    "Сначала заверши редактирование сообщения или используй /cancel."
+)
 
 
 def is_admin_private(event) -> bool:
@@ -85,6 +95,19 @@ def is_admin_private(event) -> bool:
         and chat
         and chat.type == "private"
     )
+
+
+async def _reject_active_message_template_session(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+) -> bool:
+    if await state.get_state() not in MESSAGE_TEMPLATE_SESSION_STATES:
+        return False
+    await callback.answer(
+        MESSAGE_TEMPLATE_SESSION_CONFLICT,
+        show_alert=True,
+    )
+    return True
 
 
 async def _is_not_service_command(message: types.Message) -> bool:
@@ -350,6 +373,9 @@ async def admin_panel(message: types.Message, state: FSMContext):
     if not is_admin_private(message):
         return
     async with upload_locks[message.from_user.id]:
+        if await state.get_state() in MESSAGE_TEMPLATE_SESSION_STATES:
+            await message.answer(MESSAGE_TEMPLATE_SESSION_CONFLICT)
+            return
         await state.clear()
     await _show_protocol_menu(message)
 
@@ -467,6 +493,35 @@ async def preview_message_template(
         )
 
 
+@router.callback_query(F.data.startswith("mt:copy:"))
+async def copy_message_template(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if not await _require_idle_template_session(callback, state):
+        return
+    template_key = (callback.data or "").removeprefix("mt:copy:")
+    if await _message_template_definition(template_key) is None:
+        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        return
+
+    await callback.answer()
+    info = await get_template_info(template_key)
+    try:
+        await callback.message.answer(
+            info["content_html"],
+            parse_mode="HTML",
+        )
+    except TelegramAPIError as error:
+        await callback.message.answer(
+            "Не удалось отправить текст для копирования. "
+            f"Причина: {error}"
+        )
+
+
 @router.callback_query(F.data.startswith("mt:edit:"))
 async def edit_message_template(
     callback: types.CallbackQuery,
@@ -565,8 +620,17 @@ async def receive_message_template_text(
     if not is_admin_private(message):
         await state.clear()
         return
-    if await state.get_state() != AdminMessageTemplateState.waiting_for_text.state:
-        return
+
+    async with upload_locks[message.from_user.id]:
+        if (
+            await state.get_state()
+            != AdminMessageTemplateState.waiting_for_text.state
+        ):
+            return
+        initial_data = await state.get_data()
+        template_key = initial_data.get("template_key")
+        session_token = initial_data.get("session_token")
+
     if isinstance(message.text, str) and message.text.startswith("/"):
         await message.answer(
             "Отправь текст сообщения, а для выхода используй /cancel."
@@ -578,12 +642,20 @@ async def receive_message_template_text(
         )
         return
 
-    data = await state.get_data()
-    template_key = data.get("template_key")
     template = await _message_template_definition(template_key)
     if template is None:
-        await state.clear()
-        await message.answer("Шаблон не найден. Начни редактирование заново.")
+        async with upload_locks[message.from_user.id]:
+            current_data = await state.get_data()
+            if (
+                await state.get_state()
+                == AdminMessageTemplateState.waiting_for_text.state
+                and current_data.get("template_key") == template_key
+                and current_data.get("session_token") == session_token
+            ):
+                await state.clear()
+                await message.answer(
+                    "Шаблон не найден. Начни редактирование заново."
+                )
         return
     try:
         content_html = message_to_html(message)
@@ -599,9 +671,12 @@ async def receive_message_template_text(
 
     token = uuid4().hex[:8]
     async with upload_locks[message.from_user.id]:
+        current_data = await state.get_data()
         if (
             await state.get_state()
             != AdminMessageTemplateState.waiting_for_text.state
+            or current_data.get("template_key") != template_key
+            or current_data.get("session_token") != session_token
         ):
             return
         await state.update_data(
@@ -623,7 +698,12 @@ async def receive_message_template_text(
     except TelegramAPIError as error:
         async with upload_locks[message.from_user.id]:
             data = await state.get_data()
-            if data.get("session_token") == token:
+            if (
+                await state.get_state()
+                == AdminMessageTemplateState.reviewing_text.state
+                and data.get("template_key") == template_key
+                and data.get("session_token") == token
+            ):
                 await state.set_state(
                     AdminMessageTemplateState.waiting_for_text
                 )
@@ -902,9 +982,11 @@ async def admin_back(
     if not is_admin_private(callback):
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    await callback.answer()
     async with upload_locks[callback.from_user.id]:
+        if await _reject_active_message_template_session(callback, state):
+            return
         await state.clear()
+    await callback.answer()
     await _show_protocol_menu(callback.message)
 
 
@@ -916,9 +998,11 @@ async def admin_guide(
     if not is_admin_private(callback):
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    await callback.answer()
     async with upload_locks[callback.from_user.id]:
+        if await _reject_active_message_template_session(callback, state):
+            return
         await state.clear()
+    await callback.answer()
     await _show_guide_menu(callback.message)
 
 
@@ -934,9 +1018,11 @@ async def admin_protocol(
     if code is None:
         await callback.answer("Неизвестный протокол.", show_alert=True)
         return
-    await callback.answer()
     async with upload_locks[callback.from_user.id]:
+        if await _reject_active_message_template_session(callback, state):
+            return
         await state.clear()
+    await callback.answer()
     await _show_protocol(callback.message, code)
 
 
@@ -957,8 +1043,9 @@ async def start_protocol_upload(
         return
 
     upload_id = uuid4().hex[:12]
-    await callback.answer()
     async with upload_locks[callback.from_user.id]:
+        if await _reject_active_message_template_session(callback, state):
+            return
         await state.clear()
         await state.set_state(AdminProtocolState.waiting_for_materials)
         await state.update_data(
@@ -967,6 +1054,7 @@ async def start_protocol_upload(
             materials=[],
             media_group_last_seen={},
         )
+    await callback.answer()
     await callback.message.answer(
         f"Отправь материалы протокола «{PROTOCOL_NAMES[code]}».\n"
         "Можно загрузить несколько файлов или сообщений.\n"
@@ -1215,14 +1303,16 @@ async def start_protocol_price(
         await callback.answer("Неизвестный протокол.", show_alert=True)
         return
     price_id = uuid4().hex[:12]
-    await callback.answer()
     async with upload_locks[callback.from_user.id]:
+        if await _reject_active_message_template_session(callback, state):
+            return
         await state.clear()
         await state.set_state(AdminProtocolState.waiting_for_price)
         await state.update_data(
             protocol_code=code,
             price_id=price_id,
         )
+    await callback.answer()
     await callback.message.answer(
         f"Введите стоимость интенсива «{PROTOCOL_NAMES[code]}» в рублях.\n"
         f"Текущая цена: {_admin_price(protocol['price_rub'])}",
@@ -1334,9 +1424,11 @@ async def preview_protocol(
     if code is None:
         await callback.answer("Неизвестный протокол.", show_alert=True)
         return
-    await callback.answer()
     async with upload_locks[callback.from_user.id]:
+        if await _reject_active_message_template_session(callback, state):
+            return
         await state.clear()
+    await callback.answer()
 
     if code == "all":
         materials_by_protocol = {
@@ -1432,10 +1524,12 @@ async def admin_upload(
     if not is_admin_private(callback):
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    await callback.answer()
     async with upload_locks[callback.from_user.id]:
+        if await _reject_active_message_template_session(callback, state):
+            return
         await state.clear()
         await state.set_state(AdminUploadState.waiting_for_file)
+    await callback.answer()
     await callback.message.answer(
         "📤 Отправь файл гайда.",
         reply_markup=guide_upload_cancel_keyboard(),
