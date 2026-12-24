@@ -4,6 +4,7 @@ import re
 import time
 from collections import defaultdict
 from contextlib import suppress
+from html import escape
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -38,6 +39,7 @@ from service.protocol_materials import (
 from service.message_templates import (
     MAX_TEMPLATE_LENGTH,
     canonicalize_protocol_name_references,
+    get_template,
     get_template_info,
     legal_notice_html,
     list_templates,
@@ -383,7 +385,7 @@ async def _show_message_template_editor(
         else "Стандартная версия"
     )
     details = (
-        f"<b>{template['label']}</b>\n"
+        f"<b>{escape(template['label'], quote=False)}</b>\n"
         f"Редактируемая часть · {status_text}."
     )
     await message.answer(
@@ -548,10 +550,9 @@ async def preview_message_template(
         return
     await callback.answer()
     try:
-        info = await get_template_info(template_key)
         preview = await _render_message_template_preview(
             template_key,
-            info["content_html"],
+            await get_template(template_key),
             getattr(callback, "bot", None),
         )
         await callback.message.answer(preview, parse_mode="HTML")

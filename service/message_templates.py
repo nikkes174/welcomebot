@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from html import escape
 from html.parser import HTMLParser
 from string import Formatter
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 from config import (
@@ -58,7 +58,7 @@ _LEGACY_PROTOCOL_NAMES = {
 
 def _transform_html_text(
     content_html: str,
-    transform,
+    transform: Callable[[str], str],
 ) -> str:
     """Transform visible HTML text while preserving tags and attributes."""
     parts: list[str] = []
@@ -116,11 +116,25 @@ def _protocol_name_aliases(
     }
 
 
+def _replace_text_outside_protocol_references(
+    text: str,
+    transform: Callable[[str], str],
+) -> str:
+    parts: list[str] = []
+    segment_start = 0
+    for match in _PROTOCOL_REFERENCE_PATTERN.finditer(text):
+        parts.append(transform(text[segment_start:match.start()]))
+        parts.append(match.group(0))
+        segment_start = match.end()
+    parts.append(transform(text[segment_start:]))
+    return "".join(parts)
+
+
 def canonicalize_protocol_name_references(
     content_html: str,
     protocol_names: Mapping[str, str] | None = None,
 ) -> str:
-    """Replace recognized product names in visible text with stable codes."""
+    """Replace recognized product names without touching internal references."""
     aliases = _protocol_name_aliases(protocol_names)
     if not aliases:
         return content_html
@@ -131,13 +145,19 @@ def canonicalize_protocol_name_references(
         )
     )
 
-    def replace_text(text: str) -> str:
+    def replace_aliases(text: str) -> str:
         return pattern.sub(
             lambda match: f"[[protocol:{aliases[match.group(0)]}]]",
             text,
         )
 
-    return _transform_html_text(content_html, replace_text)
+    return _transform_html_text(
+        content_html,
+        lambda text: _replace_text_outside_protocol_references(
+            text,
+            replace_aliases,
+        ),
+    )
 
 
 def resolve_protocol_name_references(
@@ -554,7 +574,7 @@ def _resolve_template_metadata(
     return result
 
 
-async def get_template_info(template_key: str) -> dict[str, Any]:
+async def _get_template_info(template_key: str) -> dict[str, Any]:
     _definition(template_key)
 
     def operation(connection: sqlite3.Connection):
@@ -574,15 +594,19 @@ async def get_template_info(template_key: str) -> dict[str, Any]:
     except sqlite3.OperationalError as error:
         if "no such table" not in str(error).lower():
             raise
-        info = _row_to_template(None, template_key)
+        return _row_to_template(None, template_key)
+    return info
+
+
+async def get_template_info(template_key: str) -> dict[str, Any]:
     return _resolve_template_metadata(
-        info,
+        await _get_template_info(template_key),
         await get_protocol_names(),
     )
 
 
 async def get_template(template_key: str) -> str:
-    info = await get_template_info(template_key)
+    info = await _get_template_info(template_key)
     return canonicalize_protocol_name_references(
         info["content_html"],
         await get_protocol_names(),
@@ -732,6 +756,13 @@ def render_template_content(
     protocol_names: Mapping[str, str] | None = None,
 ) -> str:
     found_variables = validate_template(template_key, content_html)
+    template_html = resolve_protocol_name_references(
+        canonicalize_protocol_name_references(
+            content_html,
+            protocol_names,
+        ),
+        protocol_names,
+    )
     definition = _definition(template_key)
     values = dict(values or {})
     unexpected = set(values) - set(definition["variables"])
@@ -756,16 +787,9 @@ def render_template_content(
         for name, value in values.items()
     }
     try:
-        rendered = content_html.format_map(escaped_values)
+        rendered = template_html.format_map(escaped_values)
     except (KeyError, ValueError) as error:
         raise ValueError("Не удалось подставить данные в шаблон.") from error
-    rendered = resolve_protocol_name_references(
-        canonicalize_protocol_name_references(
-            rendered,
-            protocol_names,
-        ),
-        protocol_names,
-    )
     visible_length = _validate_html(rendered)
     if visible_length > MAX_TEMPLATE_LENGTH:
         raise ValueError(
@@ -789,6 +813,10 @@ def render_editable_template_content(
         template_key,
         content_html,
         protocol_names=protocol_names,
+    )
+    content_html = resolve_protocol_name_references(
+        content_html,
+        protocol_names,
     )
     definition = _definition(template_key)
     values = dict(values or {})
@@ -869,13 +897,6 @@ def render_editable_template_content(
         else [body, *blocks]
     )
     rendered = "\n\n".join(part for part in ordered_parts if part)
-    rendered = resolve_protocol_name_references(
-        canonicalize_protocol_name_references(
-            rendered,
-            protocol_names,
-        ),
-        protocol_names,
-    )
     visible_length = _validate_html(rendered)
     if visible_length > MAX_TEMPLATE_LENGTH:
         raise ValueError(
@@ -906,7 +927,7 @@ async def render_template(
     _definition(template_key)
     protocol_names = await get_protocol_names()
     try:
-        info = await get_template_info(template_key)
+        info = await _get_template_info(template_key)
         if info["has_legacy_content"]:
             definition = _definition(template_key)
             if info["legacy_content_html"] == definition.get("legacy_default"):

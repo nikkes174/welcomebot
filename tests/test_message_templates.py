@@ -12,6 +12,7 @@ from aiogram.types import Message
 import handlers.admin as admin_handlers
 from handlers.handlers_texts import MESSAGE_TEMPLATE_DEFINITIONS
 from service.message_templates import (
+    canonicalize_protocol_name_references,
     get_template,
     get_template_info,
     initialize_message_templates_storage,
@@ -25,7 +26,7 @@ from service.message_templates import (
     validate_template,
     validate_editable_template,
 )
-from service.protocol_storage import set_protocol_name
+from service.protocol_storage import get_protocol_names, set_protocol_name
 from service.states import AdminMessageTemplateState, AdminProtocolState
 
 
@@ -163,6 +164,99 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
             await get_template("guide_upsell"),
             "Новый <b>текст</b> 🔥",
         )
+
+    async def test_protocol_reference_canonicalization_is_idempotent(self):
+        await set_protocol_name("back", "protocol:arms")
+        names = {"back": "protocol:arms"}
+        content = "Existing [[protocol:arms]]; visible protocol:arms."
+
+        canonical = canonicalize_protocol_name_references(content, names)
+
+        self.assertEqual(
+            canonical,
+            "Existing [[protocol:arms]]; visible [[protocol:back]].",
+        )
+        self.assertEqual(
+            canonicalize_protocol_name_references(canonical, names),
+            canonical,
+        )
+
+    async def test_back_arms_and_bundle_names_render_from_storage(self):
+        names = {
+            "back": "Back Edition",
+            "arms": "Arms Edition",
+            "all": "Complete Edition",
+        }
+        for code, name in names.items():
+            await set_protocol_name(code, name)
+
+        rendered = {
+            "back": await render_template("product_back"),
+            "arms": await render_template("product_arms"),
+            "all": await render_template("product_bundle"),
+        }
+
+        self.assertIn("Back Edition", rendered["back"])
+        self.assertIn("Arms Edition", rendered["arms"])
+        self.assertIn("Complete Edition", rendered["all"])
+        self.assertIn("Back Edition", rendered["all"])
+        self.assertIn("Arms Edition", rendered["all"])
+        for text in rendered.values():
+            self.assertNotIn("[[protocol:", text)
+
+    async def test_sequential_renames_keep_template_reference_current(self):
+        await set_protocol_name("back", "Back Prime One")
+        await save_template("guide_upsell", "Choice: Back Prime One", 1001)
+        self.assertEqual(
+            await get_template("guide_upsell"),
+            "Choice: [[protocol:back]]",
+        )
+
+        for name in ("Back Prime Two", "Back Prime Three", "Back & Prime Four"):
+            await set_protocol_name("back", name)
+            rendered = await render_template("guide_upsell")
+            expected_name = name.replace("&", "&amp;")
+            self.assertEqual(rendered, f"Choice: {expected_name}")
+            self.assertNotIn("[[protocol:", rendered)
+
+    async def test_rendering_escapes_names_and_leaves_dynamic_group_and_legal_data(
+        self,
+    ):
+        await set_protocol_name("back", "Back <& Prime>")
+        await set_protocol_name("arms", "Arms Prime")
+
+        product_text = await render_template("product_back")
+        self.assertIn("Back &lt;&amp; Prime&gt;", product_text)
+        self.assertNotIn("[[protocol:", product_text)
+
+        group_text = await render_template(
+            "group_access_success",
+            {"group_name": "ARMS PROTOCOL"},
+        )
+        self.assertIn("<b>ARMS PROTOCOL</b>", group_text)
+        self.assertNotIn("<b>Arms Prime</b>", group_text)
+
+        legal_link = (
+            '<a href="https://example.org/BACK%20PROTOCOL">'
+            "BACK PROTOCOL</a>"
+        )
+        legacy_template = (
+            "<b>BACK PROTOCOL</b>\n"
+            "{product_name}\n{amount}\n{legal_block}"
+        )
+        rendered_legacy = render_template_content(
+            "payment_prompt",
+            legacy_template,
+            {
+                "product_name": "BACK PROTOCOL",
+                "amount": "1 590 ₽",
+                "legal_block": legal_link,
+            },
+            protocol_names=await get_protocol_names(),
+        )
+        self.assertIn("<b>Back &lt;&amp; Prime&gt;</b>", rendered_legacy)
+        self.assertIn("\nBACK PROTOCOL\n", rendered_legacy)
+        self.assertIn(legal_link, rendered_legacy)
 
     async def test_legacy_schema_and_saved_copy_survive_editor_upgrade(self):
         legacy_path = os.path.join(self.temp_dir.name, "legacy.sqlite3")
@@ -330,7 +424,7 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
         malformed_custom_template = "<b>{unknown}</b>"
         with (
             patch(
-                "service.message_templates.get_template_info",
+                "service.message_templates._get_template_info",
                 new=AsyncMock(
                     return_value={
                         "has_legacy_content": False,
@@ -491,6 +585,10 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(premium_emoji, info["content_html"])
         self.assertNotIn("[[protocol:", info["content_html"])
+        rendered = await render_template("guide_upsell")
+        self.assertIn("<b>Back &amp; Strong</b>", rendered)
+        self.assertIn(premium_emoji, rendered)
+        self.assertNotIn("[[protocol:", rendered)
 
         callback = fake_callback("mt:edit:guide_upsell")
         state = MemoryState()
@@ -504,6 +602,24 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
             premium_emoji,
             callback.message.answer.await_args_list[0].args[0],
         )
+
+    async def test_editor_header_escapes_dynamic_protocol_name(self):
+        await set_protocol_name("back", "Back <& Prime>")
+        message = fake_message()
+
+        await admin_handlers._show_message_template_editor(
+            message,
+            "product_back",
+        )
+
+        header_call = message.answer.await_args_list[1]
+        self.assertEqual(
+            header_call.args[0],
+            "<b>Описание Back &lt;&amp; Prime&gt;</b>\n"
+            "Редактируемая часть · Стандартная версия.",
+        )
+        self.assertEqual(header_call.kwargs["parse_mode"], "HTML")
+        self.assertNotIn("[[protocol:", header_call.args[0])
 
     async def test_preview_then_confirm_saves_template(self):
         state = MemoryState()
