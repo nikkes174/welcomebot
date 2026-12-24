@@ -940,7 +940,7 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
                 "payment_success",
                 {
                     "product_name": (
-                        f"материалы интенсива «{protocol_name}»"
+                        f"материалы Протоколыа «{protocol_name}»"
                     )
                 },
             ),
@@ -985,7 +985,7 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             bot.send_message.await_args_list[0].args[1],
             "<b>Личный текст</b>\n\nК отправке готовы "
-            f"материалы интенсива «{protocol_name}».",
+            f"материалы Протоколыа «{protocol_name}».",
         )
         self.assertEqual(
             bot.send_message.await_args_list[1].args[1],
@@ -993,7 +993,7 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
                 "payment_success",
                 {
                     "product_name": (
-                        f"материалы интенсива «{protocol_name}»"
+                        f"материалы Протоколыа «{protocol_name}»"
                     )
                 },
             ),

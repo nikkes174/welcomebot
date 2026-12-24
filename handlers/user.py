@@ -102,7 +102,7 @@ async def select_protocol(callback: types.CallbackQuery):
     protocol = await get_protocol(protocol_code)
     if protocol is None:
         await callback.message.answer(
-            f"Интенсив «{await get_protocol_name(protocol_code)}» "
+            f"Протоколы «{await get_protocol_name(protocol_code)}» "
             "сейчас недоступен."
         )
         return
@@ -149,7 +149,7 @@ async def select_protocol(callback: types.CallbackQuery):
     )
     if owned:
         description += (
-            "\n\nТы уже приобрёл этот интенсив. "
+            "\n\nТы уже приобрёл этот Протоколы. "
             "Можно получить материалы ещё раз без оплаты."
         )
     elif not price_available:
@@ -223,7 +223,7 @@ async def start_protocol_payment(callback: types.CallbackQuery):
     except PaymentAlreadyPurchased:
         protocol_name = await get_protocol_name(protocol_code)
         await callback.message.answer(
-            f"Интенсив «{protocol_name}» уже приобретён. "
+            f"Протоколы «{protocol_name}» уже приобретён. "
             "Можно получить материалы ещё раз.",
             reply_markup=protocol_detail_keyboard(
                 protocol_code,
@@ -289,7 +289,7 @@ async def start_protocol_payment(callback: types.CallbackQuery):
     protocol_name = await get_protocol_name(protocol_code)
     if not confirmation_url:
         await callback.message.answer(
-            f"Платёж для интенсива «{protocol_name}» "
+            f"Платёж для Протоколыа «{protocol_name}» "
             "создан и проверяется. Ссылка появится после ответа "
             "платёжной системы; повторное списание не создавалось."
         )
@@ -331,12 +331,12 @@ async def redeliver_protocol(callback: types.CallbackQuery):
     protocol_name = await get_protocol_name(protocol_code)
     if delivery is None:
         await callback.message.answer(
-            f"Покупка интенсива «{protocol_name}» не найдена.",
+            f"Покупка Протоколыа «{protocol_name}» не найдена.",
             reply_markup=await protocols_keyboard(),
         )
         return
     await callback.message.answer(
-        f"Повторно отправляю материалы интенсива "
+        f"Повторно отправляю материалы Протоколыа "
         f"«{protocol_name}»."
     )
 

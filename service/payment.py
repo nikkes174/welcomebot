@@ -63,13 +63,13 @@ async def _delivery_success_values(protocol_code: str) -> dict[str, str]:
     if protocol_code == "all":
         return {
             "product_name": (
-                f"интенсивы {protocol_names['back']}, "
+                f"Протоколы {protocol_names['back']}, "
                 f"{protocol_names['shoulders']} и {protocol_names['arms']}"
             )
         }
     return {
         "product_name": (
-            f"материалы интенсива «{protocol_names[protocol_code]}»"
+            f"материалы Протоколыа «{protocol_names[protocol_code]}»"
         )
     }
 

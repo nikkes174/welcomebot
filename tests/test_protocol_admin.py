@@ -279,7 +279,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await get_protocol_name("back"), "Спина & Сила")
         self.assertIsNone(state.current_state)
         self.assertIn(
-            "Интенсив: Спина & Сила",
+            "Протоколы: Спина & Сила",
             saved_message.answer.await_args.args[0],
         )
         menu_buttons = [
@@ -612,7 +612,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3 490 ₽", message.answer.await_args.args[0])
         self.assertEqual(message.answer.await_count, 2)
         self.assertIn(
-            "Интенсив: Купить всё",
+            "Протоколы: Купить всё",
             message.answer.await_args_list[1].args[0],
         )
         self.assertIn("Цена: 3 490 ₽", message.answer.await_args_list[1].args[0])
@@ -1482,7 +1482,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         callback.answer.assert_awaited_once_with()
         message.answer.assert_awaited_once()
         self.assertIn(
-            "Интенсив: Back Momentum",
+            "Протоколы: Back Momentum",
             message.answer.await_args.args[0],
         )
         self.assertIn(
@@ -1571,7 +1571,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         ):
             await user_handlers.start_protocol_payment(purchased_callback)
         self.assertIn(
-            "Интенсив «Back Momentum» уже приобретён.",
+            "Протоколы «Back Momentum» уже приобретён.",
             already_purchased_message.answer.await_args.args[0],
         )
 
@@ -1587,7 +1587,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         ):
             await user_handlers.redeliver_protocol(redelivery_callback)
         self.assertIn(
-            "Покупка интенсива «Back Momentum» не найдена.",
+            "Покупка Протоколыа «Back Momentum» не найдена.",
             redelivery_message.answer.await_args.args[0],
         )
 
@@ -1631,7 +1631,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 fake_callback("protocol_back", message=owned_message)
             )
         owned_text = owned_message.answer.await_args.args[0]
-        self.assertIn("Ты уже приобрёл этот интенсив", owned_text)
+        self.assertIn("Ты уже приобрёл этот Протоколы", owned_text)
         self.assertNotIn("публичной оферты", owned_text)
         self.assertNotIn("href=", owned_text)
 

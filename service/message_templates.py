@@ -858,7 +858,7 @@ def render_editable_template_content(
         heading_lines = []
         if "product_name" in rendered_values:
             heading_lines.append(
-                f"Интенсив: {rendered_values['product_name']}"
+                f"Протоколы: {rendered_values['product_name']}"
             )
         if "amount" in rendered_values:
             heading_lines.append(

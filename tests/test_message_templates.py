@@ -460,7 +460,7 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "HTML-атрибутах"):
             validate_template(
                 "payment_prompt",
-                '<a href="{product_name}">Интенсив</a>'
+                '<a href="{product_name}">Протоколы</a>'
                 "\n{amount}\n{legal_block}",
             )
 

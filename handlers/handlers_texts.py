@@ -174,7 +174,7 @@ GUIDE_UPSELL_TEXT = (
 PROTOCOL_SELECTION_TEXT = "Выбери интересующий протокол."
 
 PAYMENT_PROMPT_TEXT = (
-    "Интенсив: {product_name}\n"
+    "Протоколы: {product_name}\n"
     "Стоимость заказа: {amount}\n\n"
     "{legal_block}\n\n"
     "Нажми кнопку ниже, чтобы перейти к оплате. Материалы будут выданы "

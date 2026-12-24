@@ -211,7 +211,7 @@ async def _show_protocol(message: types.Message, code: str):
 
     materials = await get_protocol_materials(code)
     await message.answer(
-        f"Интенсив: {protocol['name']}\n\n"
+        f"Протоколы: {protocol['name']}\n\n"
         f"Цена: {_admin_price(protocol['price_rub'])}\n"
         f"Материалов: {len(materials)}",
         reply_markup=protocol_admin_keyboard(code),
@@ -324,7 +324,7 @@ async def _render_message_template_preview(
     elif template_key == "payment_success":
         values = {
             "product_name": (
-                f"материалы интенсива «{await get_protocol_name('back')}»"
+                f"материалы Протоколыа «{await get_protocol_name('back')}»"
             )
         }
     elif template_key == "group_access_success" and bot is not None:
@@ -1618,7 +1618,7 @@ async def start_protocol_price(
         )
     await callback.answer()
     await callback.message.answer(
-        f"Введите стоимость интенсива «{protocol['name']}» в рублях.\n"
+        f"Введите стоимость Протоколыа «{protocol['name']}» в рублях.\n"
         f"Текущая цена: {_admin_price(protocol['price_rub'])}",
         reply_markup=protocol_price_cancel_keyboard(price_id),
     )
