@@ -93,8 +93,7 @@ START_MESSAGE = (
 )
 
 SUBSCRIPTION_REQUEST_TEXT = (
-    "Чтобы получить бесплатный гайд, подпишись\n"
-    "на мой Telegram-канал."
+    "Чтобы получить бесплатный гайд, подпишись на мой Telegram-канал."
 )
 
 GUIDE_UPSELL_TEXT = (
@@ -108,7 +107,7 @@ GUIDE_UPSELL_TEXT = (
     "к результату!"
 )
 
-PROTOCOL_SELECTION_TEXT = "Выбери интересующий интенсив."
+PROTOCOL_SELECTION_TEXT = "Выбери интересующий протокол."
 
 PAYMENT_PROMPT_TEXT = (
     "Интенсив: {product_name}\n"
