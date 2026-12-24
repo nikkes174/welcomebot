@@ -17,7 +17,6 @@ from handlers.group_access import (
 )
 from service import payment_storage
 from service.group_access import (
-    GROUP_ACCESS_MESSAGE,
     GROUP_CHAT_IDS,
     GROUP_TITLE_CACHE_TTL_SECONDS,
     check_group_permissions,
@@ -509,7 +508,12 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await send_group_access_message(bot, 909))
         bot.send_message.assert_awaited_once()
         args = bot.send_message.await_args.kwargs
-        self.assertEqual(args["text"], GROUP_ACCESS_MESSAGE)
+        self.assertIn("Вам открыт доступ к закрытым группам:", args["text"])
+        self.assertTrue(
+            args["text"].endswith("Нажмите кнопку ниже, чтобы вступить.")
+        )
+        for title in GROUP_TITLES.values():
+            self.assertIn(title, args["text"])
         self.assertEqual(
             [
                 button.text

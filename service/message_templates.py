@@ -18,7 +18,10 @@ from config import (
     PRIVACY_POLICY_URL,
     PROTOCOL_DB_PATH,
 )
-from handlers.handlers_texts import MESSAGE_TEMPLATE_DEFINITIONS
+from handlers.handlers_texts import (
+    MESSAGE_TEMPLATE_DEFINITIONS,
+    MONEY_EMOJI,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -210,18 +213,51 @@ def validate_template(template_key: str, content_html: str) -> set[str]:
     except (IndexError, KeyError) as error:
         raise ValueError("Некорректные фигурные скобки в шаблоне.") from error
 
-    missing = set(definition["required_variables"]) - found_variables
-    if missing:
-        missing_text = ", ".join(f"{{{name}}}" for name in sorted(missing))
-        raise ValueError(
-            f"Нужно сохранить обязательные переменные: {missing_text}."
-        )
-
     if _validate_html(content_html) > MAX_TEMPLATE_LENGTH:
         raise ValueError(
             "Исходный текст превышает лимит Telegram после разбора HTML."
         )
     return found_variables
+
+
+def validate_editable_template(
+    template_key: str,
+    content_html: str,
+) -> None:
+    """Validate the part admins edit, without allowing runtime placeholders."""
+    if not isinstance(content_html, str):
+        raise ValueError("Текст не должен быть пустым.")
+    try:
+        parsed_fields = Formatter().parse(content_html)
+        has_fields = any(
+            field_name is not None
+            for _, field_name, _, _ in parsed_fields
+        )
+    except (IndexError, KeyError, ValueError) as error:
+        raise ValueError(
+            "Отправь обычный текст без фигурных скобок."
+        ) from error
+    if has_fields:
+        raise ValueError("Отправь только редактируемую часть сообщения.")
+    validate_template(template_key, content_html)
+
+
+def _editable_content_from_legacy(
+    template_key: str,
+    content_html: str,
+) -> str:
+    definition = _definition(template_key)
+    if content_html == definition.get("legacy_default"):
+        return definition["default"]
+
+    editable = content_html
+    for variable in definition["variables"]:
+        editable = editable.replace(f"{{{variable}}}", "")
+
+    cleaned_lines = [line.rstrip() for line in editable.splitlines()]
+    editable = "\n".join(cleaned_lines)
+    editable = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", editable)
+    return editable.strip()
 
 
 def message_to_html(message: Any) -> str:
@@ -254,7 +290,7 @@ def legal_notice_html() -> str:
 
 async def initialize_message_templates_storage() -> None:
     for template_key, definition in MESSAGE_TEMPLATE_DEFINITIONS.items():
-        validate_template(template_key, definition["default"])
+        validate_editable_template(template_key, definition["default"])
 
     def operation(connection: sqlite3.Connection) -> None:
         connection.execute(
@@ -262,11 +298,23 @@ async def initialize_message_templates_storage() -> None:
             CREATE TABLE IF NOT EXISTS message_templates (
                 template_key TEXT PRIMARY KEY,
                 content_html TEXT NOT NULL,
+                editable_content_html TEXT,
                 updated_at TEXT NOT NULL,
                 updated_by INTEGER
             )
             """
         )
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(message_templates)"
+            ).fetchall()
+        }
+        if "editable_content_html" not in columns:
+            connection.execute(
+                "ALTER TABLE message_templates "
+                "ADD COLUMN editable_content_html TEXT"
+            )
         connection.execute("BEGIN IMMEDIATE")
         try:
             now = _timestamp()
@@ -274,11 +322,17 @@ async def initialize_message_templates_storage() -> None:
                 connection.execute(
                     """
                     INSERT OR IGNORE INTO message_templates (
-                        template_key, content_html, updated_at, updated_by
+                        template_key, content_html, editable_content_html,
+                        updated_at, updated_by
                     )
-                    VALUES (?, ?, ?, NULL)
+                    VALUES (?, ?, ?, ?, NULL)
                     """,
-                    (template_key, definition["default"], now),
+                    (
+                        template_key,
+                        definition["default"],
+                        definition["default"],
+                        now,
+                    ),
                 )
             connection.commit()
         except Exception:
@@ -297,11 +351,25 @@ def _row_to_template(row: sqlite3.Row | None, template_key: str) -> dict[str, An
             "updated_at": None,
             "updated_by": None,
             "is_custom": False,
+            "has_legacy_content": False,
+            "legacy_content_html": None,
         }
 
-    content_html = row["content_html"]
+    row_columns = set(row.keys())
+    legacy_content_html = row["content_html"]
+    stored_editable = (
+        row["editable_content_html"]
+        if "editable_content_html" in row_columns
+        else None
+    )
+    has_legacy_content = stored_editable is None
+    content_html = (
+        _editable_content_from_legacy(template_key, legacy_content_html)
+        if has_legacy_content
+        else stored_editable
+    )
     try:
-        validate_template(template_key, content_html)
+        validate_editable_template(template_key, content_html)
     except ValueError:
         logger.warning(
             "Ignoring invalid saved message template %s",
@@ -314,6 +382,8 @@ def _row_to_template(row: sqlite3.Row | None, template_key: str) -> dict[str, An
             "updated_at": None,
             "updated_by": None,
             "is_custom": False,
+            "has_legacy_content": False,
+            "legacy_content_html": None,
         }
 
     return {
@@ -322,6 +392,10 @@ def _row_to_template(row: sqlite3.Row | None, template_key: str) -> dict[str, An
         "updated_at": row["updated_at"],
         "updated_by": row["updated_by"],
         "is_custom": content_html != definition["default"],
+        "has_legacy_content": has_legacy_content,
+        "legacy_content_html": (
+            legacy_content_html if has_legacy_content else None
+        ),
     }
 
 
@@ -331,7 +405,8 @@ async def get_template_info(template_key: str) -> dict[str, Any]:
     def operation(connection: sqlite3.Connection):
         row = connection.execute(
             """
-            SELECT template_key, content_html, updated_at, updated_by
+            SELECT template_key, content_html, editable_content_html,
+                   updated_at, updated_by
             FROM message_templates
             WHERE template_key = ?
             """,
@@ -355,7 +430,8 @@ async def list_templates() -> list[dict[str, Any]]:
     def operation(connection: sqlite3.Connection):
         rows = connection.execute(
             """
-            SELECT template_key, content_html, updated_at, updated_by
+            SELECT template_key, content_html, editable_content_html,
+                   updated_at, updated_by
             FROM message_templates
             """
         ).fetchall()
@@ -392,7 +468,7 @@ async def save_template(
 ) -> dict[str, Any]:
     if type(updated_by) is not int or updated_by <= 0:
         raise ValueError("Некорректный Telegram ID администратора.")
-    validate_template(template_key, content_html)
+    validate_editable_template(template_key, content_html)
 
     def operation(connection: sqlite3.Connection) -> dict[str, Any]:
         connection.execute("BEGIN IMMEDIATE")
@@ -400,19 +476,27 @@ async def save_template(
             connection.execute(
                 """
                 INSERT INTO message_templates (
-                    template_key, content_html, updated_at, updated_by
+                    template_key, content_html, editable_content_html,
+                    updated_at, updated_by
                 )
-                VALUES (?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(template_key) DO UPDATE SET
-                    content_html = excluded.content_html,
+                    editable_content_html = excluded.editable_content_html,
                     updated_at = excluded.updated_at,
                     updated_by = excluded.updated_by
                 """,
-                (template_key, content_html, _timestamp(), updated_by),
+                (
+                    template_key,
+                    _definition(template_key)["default"],
+                    content_html,
+                    _timestamp(),
+                    updated_by,
+                ),
             )
             row = connection.execute(
                 """
-                SELECT template_key, content_html, updated_at, updated_by
+                SELECT template_key, content_html, editable_content_html,
+                       updated_at, updated_by
                 FROM message_templates
                 WHERE template_key = ?
                 """,
@@ -503,12 +587,105 @@ def render_template_content(
     return rendered
 
 
+def render_editable_template_content(
+    template_key: str,
+    content_html: str,
+    values: Mapping[str, object] | None = None,
+) -> str:
+    validate_editable_template(template_key, content_html)
+    definition = _definition(template_key)
+    values = dict(values or {})
+    unexpected = set(values) - set(definition["variables"])
+    if unexpected:
+        raise ValueError(
+            "Не удалось подготовить сообщение."
+        )
+
+    body = content_html.strip()
+    rendered_values = {
+        name: escape(str(value), quote=True)
+        for name, value in values.items()
+        if value is not None
+    }
+    blocks: list[str] = []
+
+    if template_key in {
+        "product_back",
+        "product_delts",
+        "product_arms",
+    }:
+        group_section = values.get("group_section")
+        if group_section:
+            blocks.append(str(group_section).strip())
+        if values.get("price") is not None:
+            blocks.append(
+                f"{MONEY_EMOJI} <b>Стоимость: "
+                f"{escape(str(values['price']), quote=True)}</b>"
+            )
+    elif template_key == "product_bundle":
+        group_section = values.get("group_section")
+        price_section = values.get("price_section")
+        if group_section:
+            blocks.append(str(group_section).strip())
+        if price_section:
+            blocks.append(str(price_section).strip())
+    elif template_key == "payment_prompt":
+        heading_lines = []
+        if "product_name" in rendered_values:
+            heading_lines.append(
+                f"Интенсив: {rendered_values['product_name']}"
+            )
+        if "amount" in rendered_values:
+            heading_lines.append(
+                f"Стоимость заказа: {rendered_values['amount']}"
+            )
+        if heading_lines:
+            blocks.append("\n".join(heading_lines))
+        legal_block = values.get("legal_block")
+        if legal_block:
+            blocks.append(str(legal_block).strip())
+        if body:
+            blocks.append(body)
+        body = ""
+    elif template_key == "purchase_reminder":
+        product_name = rendered_values.get("product_name")
+        if product_name:
+            blocks.append(
+                "Ты недавно выбрал протокол "
+                f"{product_name}, но ещё не завершил покупку."
+            )
+    elif template_key == "payment_success":
+        product_name = rendered_values.get("product_name")
+        if product_name:
+            blocks.append(f"К отправке готовы {product_name}.")
+    elif template_key == "group_access_success":
+        group_name = rendered_values.get("group_name")
+        if group_name:
+            blocks.append(
+                "Вам открыт доступ к закрытым группам:\n"
+                f"<b>{group_name}</b>"
+            )
+
+    ordered_parts = (
+        [*blocks, body]
+        if template_key in {"purchase_reminder", "group_access_success"}
+        else [body, *blocks]
+    )
+    rendered = "\n\n".join(part for part in ordered_parts if part)
+    visible_length = _validate_html(rendered)
+    if visible_length > MAX_TEMPLATE_LENGTH:
+        raise ValueError(
+            "После подстановки данных сообщение превышает лимит Telegram."
+        )
+    return rendered
+
+
 def render_default_template(
     template_key: str,
     values: Mapping[str, object] | None = None,
 ) -> str:
     definition = _definition(template_key)
-    return render_template_content(
+    return render_editable_template_content(
         template_key,
         definition["default"],
         values,
@@ -521,9 +698,23 @@ async def render_template(
 ) -> str:
     _definition(template_key)
     try:
-        return render_template_content(
+        info = await get_template_info(template_key)
+        if info["has_legacy_content"]:
+            definition = _definition(template_key)
+            if info["legacy_content_html"] == definition.get("legacy_default"):
+                return render_editable_template_content(
+                    template_key,
+                    definition["default"],
+                    values,
+                )
+            return render_template_content(
+                template_key,
+                info["legacy_content_html"],
+                values,
+            )
+        return render_editable_template_content(
             template_key,
-            await get_template(template_key),
+            info["content_html"],
             values,
         )
     except Exception:

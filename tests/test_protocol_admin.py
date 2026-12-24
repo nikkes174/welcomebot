@@ -1175,6 +1175,45 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 group_access.group_title_cache.clear()
 
+    async def test_product_template_review_uses_live_price_and_group_title(
+        self,
+    ):
+        await set_protocol_price("back", 1590)
+        state = MemoryState()
+        edit_callback = fake_callback(
+            "mt:edit:product_back",
+            bot=SimpleNamespace(),
+        )
+        candidate_message = fake_message(
+            text="Дополнительное описание продукта.",
+            bot=SimpleNamespace(),
+        )
+
+        with (
+            patch.object(admin_handlers, "ADMINS", [1001]),
+            patch.object(
+                admin_handlers,
+                "get_configured_group_titles",
+                AsyncMock(return_value={"back": "Back <Members>"}),
+            ),
+        ):
+            await admin_handlers.edit_message_template(edit_callback, state)
+            await admin_handlers.receive_message_template_text(
+                candidate_message,
+                state,
+            )
+
+        preview = candidate_message.answer.await_args.args[0]
+        self.assertIn("Дополнительное описание продукта.", preview)
+        self.assertIn("1 590 ₽", preview)
+        self.assertIn("Back &lt;Members&gt;", preview)
+        self.assertNotIn("{price}", preview)
+        self.assertNotIn("{group_section}", preview)
+        self.assertEqual(
+            candidate_message.answer.await_args.kwargs["parse_mode"],
+            "HTML",
+        )
+
     async def test_product_description_omits_unconfigured_group_access(self):
         with patch.dict(
             group_access.GROUP_CHAT_IDS,
@@ -1657,8 +1696,8 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             callback.message.answer.await_args.args[0],
-            "Чтобы получить бесплатный гайд, подпишись\n"
-            "на мой Telegram-канал.",
+            "Чтобы получить бесплатный гайд, подпишись на мой "
+            "Telegram-канал.",
         )
         self.assertEqual(
             [button.text for row in callback.message.answer.await_args.kwargs[

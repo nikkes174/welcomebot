@@ -1,6 +1,5 @@
 import logging
 from datetime import datetime, timedelta, timezone
-from html import escape
 
 from aiogram import F, Router, types
 from aiogram.types import LinkPreviewOptions
@@ -9,10 +8,6 @@ from config import (
     PURCHASE_REMINDER_COOLDOWN_HOURS,
     PURCHASE_REMINDER_DELAY_MINUTES,
     PURCHASE_REMINDER_ENABLED,
-)
-from handlers.handlers_texts import (
-    LOCK_EMOJI,
-    MONEY_EMOJI,
 )
 from keyboards import (
     start_keyboard,
@@ -48,6 +43,7 @@ from service.message_templates import (
     legal_notice_html,
     render_template,
 )
+from service.product_descriptions import product_description
 from service.subscription import is_subscribed
 
 router = Router()
@@ -63,83 +59,11 @@ async def _product_description(
     group_titles: dict[str, str],
     individual_prices: dict[str, int | None] | None = None,
 ) -> str:
-    def format_amount(value: int | None) -> str:
-        if type(value) is int and value > 0:
-            return f"{value:,}".replace(",", " ") + " ₽"
-        return "не установлена"
-
-    if protocol_code == "all":
-        configured_titles = [
-            escape(group_titles[code], quote=True)
-            for code in INDIVIDUAL_PROTOCOL_CODES
-            if group_titles.get(code)
-        ]
-        if configured_titles:
-            heading = (
-                f"{LOCK_EMOJI} Доступ ко всем трём закрытым группам:"
-                if len(configured_titles) == len(INDIVIDUAL_PROTOCOL_CODES)
-                else f"{LOCK_EMOJI} Доступ к закрытым группам:"
-            )
-            group_section = (
-                f"{heading}\n\n"
-                + "\n".join(f"• {title}" for title in configured_titles)
-                + "\n\n"
-            )
-        else:
-            group_section = ""
-
-        prices = individual_prices or {}
-        individual_values = [prices.get(code) for code in INDIVIDUAL_PROTOCOL_CODES]
-        all_individual_prices = all(
-            type(value) is int and value > 0
-            for value in individual_values
-        )
-        savings = (
-            sum(individual_values) - price_rub
-            if all_individual_prices
-            and type(price_rub) is int
-            and price_rub > 0
-            else None
-        )
-        if savings is not None and savings > 0:
-            ordinary_price = f"{sum(individual_values):,}".replace(",", " ")
-            savings_text = f"{savings:,}".replace(",", " ")
-            price_section = (
-                f"Обычная стоимость: <s>{ordinary_price} ₽</s>\n\n"
-                f"{MONEY_EMOJI} <b>Стоимость комплекта: "
-                f"{format_amount(price_rub)}</b>\n\n"
-                f"<b>🔥 Твоя экономия: {savings_text} ₽</b>"
-            )
-        else:
-            price_section = (
-                f"{MONEY_EMOJI} <b>Стоимость комплекта: "
-                f"{format_amount(price_rub)}</b>"
-            )
-        return await render_template(
-            "product_bundle",
-            {
-                "group_section": group_section,
-                "price_section": price_section,
-            },
-        )
-
-    group_section = ""
-    if group_titles.get(protocol_code):
-        group_section = (
-            f"{LOCK_EMOJI} Доступ к закрытой группе "
-            f"«{escape(group_titles[protocol_code], quote=True)}».\n\n"
-        )
-    template_key = {
-        "back": "product_back",
-        "shoulders": "product_delts",
-        "arms": "product_arms",
-    }[protocol_code]
-    return await render_template(
-        template_key,
-        {
-            "group_section": group_section,
-            "price": format_amount(price_rub),
-        },
+    return await product_description(
+        protocol_code,
+        price_rub,
+        group_titles,
+        individual_prices,
     )
 
 

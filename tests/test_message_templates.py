@@ -23,6 +23,7 @@ from service.message_templates import (
     restore_default_template,
     save_template,
     validate_template,
+    validate_editable_template,
 )
 from service.states import AdminMessageTemplateState, AdminProtocolState
 
@@ -114,6 +115,13 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
         )
         for key, definition in MESSAGE_TEMPLATE_DEFINITIONS.items():
             self.assertEqual(await get_template(key), definition["default"])
+            if definition["variables"]:
+                self.assertFalse(
+                    any(
+                        "{" + name + "}" in definition["default"]
+                        for name in definition["variables"]
+                    )
+                )
 
     async def test_sqlite_schema_has_requested_template_columns(self):
         connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
@@ -127,7 +135,13 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
         finally:
             connection.close()
         self.assertTrue(
-            {"template_key", "content_html", "updated_at", "updated_by"}
+            {
+                "template_key",
+                "content_html",
+                "editable_content_html",
+                "updated_at",
+                "updated_by",
+            }
             <= columns
         )
 
@@ -148,6 +162,104 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
             await get_template("guide_upsell"),
             "Новый <b>текст</b> 🔥",
         )
+
+    async def test_legacy_schema_and_saved_copy_survive_editor_upgrade(self):
+        legacy_path = os.path.join(self.temp_dir.name, "legacy.sqlite3")
+        legacy_copy = (
+            "<b>Авторское описание</b>\n\n"
+            "Сохранённая фраза {group_section}\n"
+            "<b>Своя цена: {price}</b>"
+        )
+        legacy_group_message = MESSAGE_TEMPLATE_DEFINITIONS[
+            "group_access_success"
+        ]["legacy_default"]
+        connection = sqlite3.connect(legacy_path)
+        try:
+            connection.execute(
+                """
+                CREATE TABLE message_templates (
+                    template_key TEXT PRIMARY KEY,
+                    content_html TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    updated_by INTEGER
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO message_templates (
+                    template_key, content_html, updated_at, updated_by
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                ("product_back", legacy_copy, "legacy-time", 1001),
+            )
+            connection.execute(
+                """
+                INSERT INTO message_templates (
+                    template_key, content_html, updated_at, updated_by
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    "group_access_success",
+                    legacy_group_message,
+                    "legacy-time",
+                    1001,
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        old_path = os.environ["PROTOCOL_DB_PATH"]
+        os.environ["PROTOCOL_DB_PATH"] = legacy_path
+        try:
+            await initialize_message_templates_storage()
+            info = await get_template_info("product_back")
+            self.assertTrue(info["has_legacy_content"])
+            self.assertEqual(info["legacy_content_html"], legacy_copy)
+            self.assertIn("Авторское описание", info["content_html"])
+            self.assertIn("Сохранённая фраза", info["content_html"])
+            self.assertNotIn("{price}", info["content_html"])
+            self.assertNotIn("{group_section}", info["content_html"])
+
+            rendered = await render_template(
+                "product_back",
+                {
+                    "group_section": "Группа текущего курса",
+                    "price": "1 590 ₽",
+                },
+            )
+            self.assertIn("Сохранённая фраза Группа текущего курса", rendered)
+            self.assertIn("Своя цена: 1 590 ₽", rendered)
+            group_rendered = await render_template(
+                "group_access_success",
+                {"group_name": "Back Group"},
+            )
+            self.assertIn("Back Group", group_rendered)
+
+            await save_template(
+                "product_back",
+                "<b>Новая редактируемая часть</b>",
+                1002,
+            )
+            connection = sqlite3.connect(legacy_path)
+            try:
+                raw_copy, editable_copy = connection.execute(
+                    """
+                    SELECT content_html, editable_content_html
+                    FROM message_templates
+                    WHERE template_key = ?
+                    """,
+                    ("product_back",),
+                ).fetchone()
+            finally:
+                connection.close()
+            self.assertEqual(raw_copy, legacy_copy)
+            self.assertEqual(editable_copy, "<b>Новая редактируемая часть</b>")
+        finally:
+            os.environ["PROTOCOL_DB_PATH"] = old_path
 
     async def test_restore_default_replaces_custom_text(self):
         await save_template("protocol_selection", "Кастомный вариант", 1001)
@@ -175,16 +287,20 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
             MESSAGE_TEMPLATE_DEFINITIONS["guide_upsell"]["default"],
         )
 
-    async def test_variables_are_validated_and_dynamically_substituted(self):
+    async def test_legacy_variables_still_render_but_cannot_be_saved_for_editing(
+        self,
+    ):
         custom = (
             "<b>{product_name}</b>\n"
             "{amount}\n\n"
             "{legal_block}"
         )
         validate_template("payment_prompt", custom)
-        await save_template("payment_prompt", custom, 1001)
-        rendered = await render_template(
+        with self.assertRaisesRegex(ValueError, "редактируемую часть"):
+            validate_editable_template("payment_prompt", custom)
+        rendered = render_template_content(
             "payment_prompt",
+            custom,
             {
                 "product_name": "<BACK>",
                 "amount": "1 590 ₽",
@@ -198,11 +314,12 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
             rendered,
         )
 
-    async def test_rejects_unknown_missing_and_malformed_template_values(self):
+    async def test_rejects_placeholders_and_malformed_template_values(self):
         with self.assertRaisesRegex(ValueError, "Неизвестная переменная"):
             validate_template("guide_upsell", "Текст {unknown}")
-        with self.assertRaisesRegex(ValueError, "обязательные переменные"):
-            validate_template("payment_prompt", "Оплата {amount}")
+        validate_editable_template("payment_prompt", "Обычный текст")
+        with self.assertRaisesRegex(ValueError, "редактируемую часть"):
+            validate_editable_template("payment_prompt", "Оплата {amount}")
         with self.assertRaisesRegex(ValueError, "HTML-тег"):
             validate_template("guide_upsell", "<script>bad</script>")
         with self.assertRaisesRegex(ValueError, "Нарушена вложенность"):
@@ -212,8 +329,13 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
         malformed_custom_template = "<b>{unknown}</b>"
         with (
             patch(
-                "service.message_templates.get_template",
-                new=AsyncMock(return_value=malformed_custom_template),
+                "service.message_templates.get_template_info",
+                new=AsyncMock(
+                    return_value={
+                        "has_legacy_content": False,
+                        "content_html": malformed_custom_template,
+                    }
+                ),
             ),
             self.assertLogs("service.message_templates", level="ERROR"),
         ):
@@ -239,7 +361,7 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
                 {"product_name": "🔥" * 2049},
             )
 
-    async def test_required_variables_cannot_be_placed_in_html_attributes(self):
+    async def test_legacy_values_cannot_be_placed_in_html_attributes(self):
         with self.assertRaisesRegex(ValueError, "HTML-атрибутах"):
             validate_template(
                 "payment_prompt",
@@ -355,7 +477,7 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
                     for row in preview_markup.inline_keyboard
                     for button in row
                 ],
-                ["Сохранить", "Редактировать повторно", "Отмена"],
+                ["Сохранить", "Изменить", "Отмена"],
             )
             self.assertEqual(
                 candidate_message.answer.await_args.kwargs["parse_mode"],
@@ -432,25 +554,19 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
                 ],
             )
 
-    async def test_copy_action_sends_raw_template_without_sample_values(self):
+    async def test_editor_shows_only_the_editable_part(self):
         template_key = "product_back"
         content_html = (
-            '<b>Цена: {price}</b>\n'
-            "{group_section}\n"
+            "<b>Пользовательское описание</b>\n"
             '<a href="https://example.com/?a=1&amp;b=2">Ссылка</a> '
             '<tg-emoji emoji-id="5368324170671202286">😎</tg-emoji>'
         )
         await save_template(template_key, content_html, 1001)
 
         editor_callback = fake_callback(f"mt:select:{template_key}")
-        callback = fake_callback(f"mt:copy:{template_key}")
         with patch.object(admin_handlers, "ADMINS", [1001]):
             await admin_handlers.select_message_template(
                 editor_callback,
-                MemoryState(),
-            )
-            await admin_handlers.copy_message_template(
-                callback,
                 MemoryState(),
             )
 
@@ -461,21 +577,42 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
             ].inline_keyboard
             for button in row
         ]
-        self.assertIn("Получить текст для редактирования", editor_labels)
-        callback.answer.assert_awaited_once_with()
         self.assertEqual(
-            callback.message.answer.await_args.args[0],
+            editor_labels,
+            ["Изменить текст", "Восстановить стандартный текст", "◀️ Назад"],
+        )
+        self.assertEqual(
+            editor_callback.message.answer.await_args_list[0].args[0],
             content_html,
         )
         self.assertEqual(
-            callback.message.answer.await_args.kwargs["parse_mode"],
+            editor_callback.message.answer.await_args_list[0].kwargs[
+                "parse_mode"
+            ],
             "HTML",
         )
-        self.assertIn("{price}", callback.message.answer.await_args.args[0])
-        self.assertIn(
-            "{group_section}",
-            callback.message.answer.await_args.args[0],
+        self.assertNotIn("{price}", str(editor_labels))
+        self.assertNotIn("{group_section}", str(editor_labels))
+
+    async def test_edit_sends_current_formatted_copy_before_prompt(self):
+        content_html = (
+            "<b>Текущий текст</b> "
+            '<tg-emoji emoji-id="5368324170671202286">😎</tg-emoji>'
         )
+        await save_template("guide_upsell", content_html, 1001)
+        callback = fake_callback("mt:edit:guide_upsell")
+        state = MemoryState()
+
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.edit_message_template(callback, state)
+
+        self.assertEqual(callback.message.answer.await_count, 2)
+        current_text_call, prompt_call = callback.message.answer.await_args_list
+        self.assertEqual(current_text_call.args[0], content_html)
+        self.assertEqual(current_text_call.kwargs["parse_mode"], "HTML")
+        self.assertEqual(await get_template("guide_upsell"), content_html)
+        self.assertNotIn("{", prompt_call.args[0])
+        self.assertNotIn("HTML", prompt_call.args[0])
 
     async def test_cancel_edit_keeps_previous_version(self):
         old_text = "Старая пользовательская версия"
@@ -584,7 +721,10 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
             state.current_state,
             AdminMessageTemplateState.waiting_for_text.state,
         )
-        self.assertIn("can't parse entities", message.answer.await_args.args[0])
+        self.assertIn(
+            "Не удалось показать сообщение",
+            message.answer.await_args.args[0],
+        )
 
     async def test_non_admin_cannot_start_or_save_template_changes(self):
         state = MemoryState()

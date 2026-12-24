@@ -937,7 +937,7 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         await initialize_message_templates_storage()
         await save_template(
             "payment_success",
-            "<b>Личный текст: {product_name}</b>",
+            "<b>Личный текст</b>",
             updated_by=1001,
         )
         await replace_protocol_materials(
@@ -967,8 +967,8 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_message.await_count, 2)
         self.assertEqual(
             bot.send_message.await_args_list[0].args[1],
-            "<b>Личный текст: "
-            f"материалы интенсива «{PROTOCOL_NAMES['back']}»</b>",
+            "<b>Личный текст</b>\n\nК отправке готовы "
+            f"материалы интенсива «{PROTOCOL_NAMES['back']}».",
         )
         self.assertEqual(
             bot.send_message.await_args_list[1].args[1],

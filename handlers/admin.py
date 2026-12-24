@@ -4,7 +4,7 @@ import re
 import time
 from collections import defaultdict
 from contextlib import suppress
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 from aiogram import F, Router, types
@@ -28,6 +28,7 @@ from keyboards import (
     protocol_upload_keyboard,
 )
 from service.file_storage import load_file, save_file
+from service.group_access import get_configured_group_titles
 from service.protocol_materials import (
     extract_material,
     resolve_bundle_materials,
@@ -36,14 +37,15 @@ from service.protocol_materials import (
 from service.message_templates import (
     MAX_TEMPLATE_LENGTH,
     get_template_info,
+    legal_notice_html,
     list_templates,
     message_to_html,
-    render_template_content,
+    render_editable_template_content,
     restore_default_template,
-    sample_template_values,
     save_template,
-    validate_template,
+    validate_editable_template,
 )
+from service.product_descriptions import product_description
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     MAX_SQLITE_INTEGER,
@@ -253,17 +255,85 @@ async def _message_template_definition(
     return None
 
 
-def _message_template_variables_text(template: dict) -> str:
-    variables = template["variables"]
-    if not variables:
-        return "Доступные переменные: нет."
+async def _render_message_template_preview(
+    template_key: str,
+    content_html: str,
+    bot: Any | None,
+) -> str:
+    product_codes = {
+        "product_back": "back",
+        "product_delts": "shoulders",
+        "product_arms": "arms",
+        "product_bundle": "all",
+    }
+    protocol_code = product_codes.get(template_key)
+    if protocol_code is not None:
+        protocol = await get_protocol(protocol_code)
+        if protocol is None:
+            price_rub = None
+        else:
+            price_rub = protocol["price_rub"]
+        group_codes = (
+            INDIVIDUAL_PROTOCOL_CODES
+            if protocol_code == "all"
+            else (protocol_code,)
+        )
+        group_titles = (
+            await get_configured_group_titles(bot, group_codes)
+            if bot is not None
+            else {}
+        )
+        individual_prices = None
+        if protocol_code == "all":
+            individual_prices = {
+                item["code"]: item["price_rub"]
+                for item in await list_protocols()
+                if item["code"] in INDIVIDUAL_PROTOCOL_CODES
+            }
+        return await product_description(
+            protocol_code,
+            price_rub,
+            group_titles,
+            individual_prices,
+            content_html=content_html,
+        )
 
-    required = set(template["required_variables"])
-    lines = ["Доступные переменные:"]
-    for name, description in variables.items():
-        marker = " (обязательная)" if name in required else " (необязательная)"
-        lines.append(f"{{{name}}}{marker} — {description}")
-    return "\n".join(lines)
+    values: dict[str, str] = {}
+    if template_key == "payment_prompt":
+        protocol = await get_protocol("back")
+        price_rub = protocol["price_rub"] if protocol else None
+        amount = (
+            f"{price_rub:,}".replace(",", " ") + " ₽"
+            if type(price_rub) is int and price_rub > 0
+            else "не установлена"
+        )
+        values = {
+            "product_name": PROTOCOL_NAMES["back"],
+            "amount": amount,
+            "legal_block": legal_notice_html(),
+        }
+    elif template_key == "purchase_reminder":
+        values = {"product_name": PROTOCOL_NAMES["back"]}
+    elif template_key == "payment_success":
+        values = {
+            "product_name": (
+                f"материалы интенсива «{PROTOCOL_NAMES['back']}»"
+            )
+        }
+    elif template_key == "group_access_success" and bot is not None:
+        titles = await get_configured_group_titles(bot)
+        group_names = [
+            titles[code]
+            for code in INDIVIDUAL_PROTOCOL_CODES
+            if titles.get(code)
+        ]
+        if group_names:
+            values = {"group_name": ", ".join(group_names)}
+    return render_editable_template_content(
+        template_key,
+        content_html,
+        values,
+    )
 
 
 async def _show_message_template_menu(
@@ -290,21 +360,15 @@ async def _show_message_template_editor(
 ) -> None:
     template = await _message_template_definition(template_key)
     if template is None:
-        await message.answer("Неизвестный шаблон сообщения.")
+        await message.answer("Не удалось открыть этот текст.")
         return
 
     info = await get_template_info(template_key)
     try:
-        preview = render_template_content(
-            template_key,
-            info["content_html"],
-            sample_template_values(template_key),
-        )
-        await message.answer(preview, parse_mode="HTML")
-    except (TelegramAPIError, ValueError) as error:
+        await message.answer(info["content_html"], parse_mode="HTML")
+    except TelegramAPIError:
         await message.answer(
-            "Не удалось показать предпросмотр текущего текста: "
-            f"{error}"
+            "Не удалось показать текущий текст. Попробуй открыть его ещё раз."
         )
 
     status_text = (
@@ -314,8 +378,7 @@ async def _show_message_template_editor(
     )
     details = (
         f"<b>{template['label']}</b>\n"
-        f"Статус: {status_text}\n"
-        f"{_message_template_variables_text(template)}"
+        f"Редактируемая часть · {status_text}."
     )
     await message.answer(
         details,
@@ -361,8 +424,7 @@ async def _matches_template_session(
 def _message_template_edit_prompt(template: dict) -> str:
     return (
         f"Отправь новый текст для сообщения «{template['label']}» одним "
-        "сообщением.\n\n"
-        f"{_message_template_variables_text(template)}\n\n"
+        "сообщением. Сохрани нужные выделения, ссылки и эмодзи.\n\n"
         f"Максимальная длина — {MAX_TEMPLATE_LENGTH} символов. "
         "Чтобы выйти без сохранения, отправь /cancel."
     )
@@ -458,7 +520,7 @@ async def select_message_template(
         return
     template_key = (callback.data or "").removeprefix("mt:select:")
     if await _message_template_definition(template_key) is None:
-        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        await callback.answer("Этот текст больше недоступен.", show_alert=True)
         return
     await callback.answer()
     await _show_message_template_editor(callback.message, template_key)
@@ -476,20 +538,25 @@ async def preview_message_template(
         return
     template_key = (callback.data or "").removeprefix("mt:preview:")
     if await _message_template_definition(template_key) is None:
-        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        await callback.answer("Этот текст больше недоступен.", show_alert=True)
         return
     await callback.answer()
     try:
         info = await get_template_info(template_key)
-        preview = render_template_content(
+        preview = await _render_message_template_preview(
             template_key,
             info["content_html"],
-            sample_template_values(template_key),
+            getattr(callback, "bot", None),
         )
         await callback.message.answer(preview, parse_mode="HTML")
     except (TelegramAPIError, ValueError) as error:
+        logging.warning(
+            "Could not preview message template %s (%s)",
+            template_key,
+            type(error).__name__,
+        )
         await callback.message.answer(
-            f"Не удалось выполнить предпросмотр: {error}"
+            "Не удалось показать сообщение сейчас. Попробуй ещё раз."
         )
 
 
@@ -505,7 +572,7 @@ async def copy_message_template(
         return
     template_key = (callback.data or "").removeprefix("mt:copy:")
     if await _message_template_definition(template_key) is None:
-        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        await callback.answer("Этот текст больше недоступен.", show_alert=True)
         return
 
     await callback.answer()
@@ -515,10 +582,9 @@ async def copy_message_template(
             info["content_html"],
             parse_mode="HTML",
         )
-    except TelegramAPIError as error:
+    except TelegramAPIError:
         await callback.message.answer(
-            "Не удалось отправить текст для копирования. "
-            f"Причина: {error}"
+            "Не удалось показать текст сейчас. Попробуй ещё раз."
         )
 
 
@@ -533,10 +599,11 @@ async def edit_message_template(
     template_key = (callback.data or "").removeprefix("mt:edit:")
     template = await _message_template_definition(template_key)
     if template is None:
-        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        await callback.answer("Этот текст больше недоступен.", show_alert=True)
         return
 
     token = uuid4().hex[:8]
+    info = await get_template_info(template_key)
     async with upload_locks[callback.from_user.id]:
         if await state.get_state() is not None:
             await callback.answer(
@@ -550,6 +617,21 @@ async def edit_message_template(
             session_token=token,
         )
     await callback.answer()
+    try:
+        await callback.message.answer(
+            info["content_html"],
+            parse_mode="HTML",
+        )
+    except TelegramAPIError:
+        async with upload_locks[callback.from_user.id]:
+            data = await state.get_data()
+            if data.get("session_token") == token:
+                await state.clear()
+        await callback.message.answer(
+            "Не удалось показать текущий текст. Попробуй начать изменение "
+            "ещё раз."
+        )
+        return
     await callback.message.answer(_message_template_edit_prompt(template))
 
 
@@ -564,7 +646,7 @@ async def preview_message_template_restore(
     template_key = (callback.data or "").removeprefix("mt:restore:")
     template = await _message_template_definition(template_key)
     if template is None:
-        await callback.answer("Неизвестный шаблон.", show_alert=True)
+        await callback.answer("Этот текст больше недоступен.", show_alert=True)
         return
 
     token = uuid4().hex[:8]
@@ -585,10 +667,10 @@ async def preview_message_template_restore(
 
     await callback.answer()
     try:
-        preview = render_template_content(
+        preview = await _render_message_template_preview(
             template_key,
             template["default"],
-            sample_template_values(template_key),
+            getattr(callback, "bot", None),
         )
         await callback.message.answer(
             preview,
@@ -604,8 +686,8 @@ async def preview_message_template_restore(
             if data.get("session_token") == token:
                 await state.clear()
         await callback.message.answer(
-            "Не удалось проверить стандартный текст через Telegram: "
-            f"{error}. Сохранённая версия не изменена."
+            "Не удалось показать стандартный текст. Сохранённая версия "
+            "не изменена."
         )
 
 
@@ -654,19 +736,33 @@ async def receive_message_template_text(
             ):
                 await state.clear()
                 await message.answer(
-                    "Шаблон не найден. Начни редактирование заново."
+                    "Текст не найден. Начни изменение заново."
                 )
         return
     try:
         content_html = message_to_html(message)
-        validate_template(template_key, content_html)
-        preview = render_template_content(
+        validate_editable_template(template_key, content_html)
+        preview = await _render_message_template_preview(
             template_key,
             content_html,
-            sample_template_values(template_key),
+            getattr(message, "bot", None),
         )
     except ValueError as error:
-        await message.answer(f"Не удалось принять текст: {error}")
+        error_text = str(error)
+        if "пустым" in error_text:
+            await message.answer("Текст не должен быть пустым.")
+        elif "длинный" in error_text or "лимит" in error_text:
+            await message.answer(
+                "Итоговое сообщение слишком длинное. Сократи текст и "
+                "отправь его ещё раз."
+            )
+        elif "редактируемую часть" in error_text:
+            await message.answer(error_text)
+        else:
+            await message.answer(
+                "Не удалось принять текст. Проверь оформление и ссылки, "
+                "затем отправь сообщение ещё раз."
+            )
         return
 
     token = uuid4().hex[:8]
@@ -695,7 +791,7 @@ async def receive_message_template_text(
                 token,
             ),
         )
-    except TelegramAPIError as error:
+    except TelegramAPIError:
         async with upload_locks[message.from_user.id]:
             data = await state.get_data()
             if (
@@ -712,8 +808,8 @@ async def receive_message_template_text(
                     session_token=uuid4().hex[:8],
                 )
         await message.answer(
-            "Telegram не принял предпросмотр; текст не сохранён. "
-            f"Причина: {error}"
+            "Не удалось показать сообщение в таком оформлении. Текст не "
+            "сохранён. Проверь выделения и ссылки, затем попробуй ещё раз."
         )
 
 
@@ -743,7 +839,7 @@ async def save_message_template(
         data = await state.get_data()
         content_html = data.get("candidate_html")
         try:
-            validate_template(template_key, content_html)
+            validate_editable_template(template_key, content_html)
             await save_template(
                 template_key,
                 content_html,
@@ -793,7 +889,7 @@ async def edit_message_template_again(
             return
         template = await _message_template_definition(template_key)
         if template is None:
-            await callback.answer("Шаблон не найден.", show_alert=True)
+            await callback.answer("Этот текст больше недоступен.", show_alert=True)
             await state.clear()
             return
         next_token = uuid4().hex[:8]
