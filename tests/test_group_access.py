@@ -30,6 +30,7 @@ from service.payment import PaymentService, delivery_success_text
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     initialize_protocol_storage,
+    set_protocol_name,
 )
 
 
@@ -500,6 +501,31 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
             title = await get_group_title(bot, "shoulders")
 
         self.assertEqual(title, "DELTS PROTOCOL")
+
+    async def test_product_rename_does_not_rename_telegram_group(self):
+        product_name = "B" * 50
+        await set_protocol_name("back", product_name)
+        bot = fake_bot()
+
+        configured = await group_access.configured_groups()
+        back_group = next(
+            group for group in configured
+            if group["protocol_code"] == "back"
+        )
+        titles = await group_access.get_configured_group_titles(
+            bot,
+            ("back",),
+        )
+
+        self.assertEqual(back_group["name"], product_name)
+        self.assertEqual(titles["back"], "Back Group")
+        bot.get_chat.assert_awaited_once_with(GROUP_IDS["back"])
+        await get_or_create_invite_link(bot, "back")
+        invite_name = bot.create_chat_invite_link.await_args.kwargs["name"]
+        self.assertLessEqual(
+            len(invite_name),
+            group_access.TELEGRAM_INVITE_LINK_NAME_LIMIT,
+        )
 
     async def test_main_menu_access_buttons_include_only_purchased_groups(self):
         await self._record_paid_purchase(909, "all")

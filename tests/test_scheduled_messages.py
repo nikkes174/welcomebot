@@ -14,6 +14,7 @@ from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     initialize_protocol_storage,
     replace_protocol_materials,
+    set_protocol_name,
     set_protocol_price,
 )
 from service.scheduled_messages import ScheduledMessageProcessor
@@ -321,6 +322,27 @@ class ScheduledMessageTests(unittest.IsolatedAsyncioTestCase):
             "но ещё не завершил покупку.\n\n"
             "Если хочешь продолжить оформление, нажми кнопку ниже.",
         )
+        self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
+
+    async def test_purchase_reminder_uses_current_protocol_name(self):
+        await set_protocol_name("back", "Back Momentum")
+        job = await schedule_purchase_reminder(
+            1001,
+            "back",
+            now=self.base,
+            scheduled_at=self.base,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(
+            scheduled_module.payment_service,
+            "has_access",
+            AsyncMock(return_value=False),
+        ):
+            await ScheduledMessageProcessor(bot).process_due(self.base)
+
+        sent_text = bot.send_message.await_args.args[1]
+        self.assertIn("Back Momentum", sent_text)
+        self.assertNotIn("BACK PROTOCOL", sent_text)
         self.assertEqual((await get_scheduled_message(job["id"]))["status"], "sent")
 
     async def test_processor_claim_prevents_parallel_delivery(self):

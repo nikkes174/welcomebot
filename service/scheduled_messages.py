@@ -18,7 +18,6 @@ from service.message_templates import render_template
 from service.payment import payment_service
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
-    PROTOCOL_NAMES,
     get_protocol,
     get_protocol_materials,
 )
@@ -263,7 +262,7 @@ class ScheduledMessageProcessor:
         return (
             await render_template(
                 "purchase_reminder",
-                {"product_name": PROTOCOL_NAMES[protocol_code]},
+                {"product_name": protocol["name"]},
             ),
             purchase_reminder_keyboard(protocol_code),
         )

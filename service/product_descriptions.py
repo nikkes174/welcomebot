@@ -7,7 +7,10 @@ from service.message_templates import (
     render_editable_template_content,
     render_template,
 )
-from service.protocol_storage import INDIVIDUAL_PROTOCOL_CODES
+from service.protocol_storage import (
+    INDIVIDUAL_PROTOCOL_CODES,
+    get_protocol_names,
+)
 
 
 _TEMPLATE_KEYS = {
@@ -89,8 +92,10 @@ async def product_description(
 
     if content_html is None:
         return await render_template(template_key, values)
+    protocol_names = await get_protocol_names()
     return render_editable_template_content(
         template_key,
         content_html,
         values,
+        protocol_names=protocol_names,
     )

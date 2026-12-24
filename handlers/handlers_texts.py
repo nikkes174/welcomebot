@@ -63,7 +63,7 @@ BUNDLE_PRODUCT_DESCRIPTION = (
 )
 
 BACK_PRODUCT_EDITABLE_DESCRIPTION = (
-    "<b>🔙 BACK PROTOCOL</b>\n\n"
+    "<b>🔙 [[protocol:back]]</b>\n\n"
     "Авторский тренировочный протокол для развития широкой, мощной и "
     "рельефной спины.\n\n"
     "• Продуманная система тренировок.\n"
@@ -74,7 +74,7 @@ BACK_PRODUCT_EDITABLE_DESCRIPTION = (
     f"{FOOD_EMOJI} Рекомендации по питанию."
 )
 DELTS_PRODUCT_EDITABLE_DESCRIPTION = (
-    "<b>🔥 DELTS PROTOCOL</b>\n\n"
+    "<b>🔥 [[protocol:shoulders]]</b>\n\n"
     "Авторская тренировочная программа для развития объёмных, округлых и "
     "выразительных плеч.\n\n"
     "• Акцент на развитие всех пучков дельтовидных мышц.\n"
@@ -85,7 +85,7 @@ DELTS_PRODUCT_EDITABLE_DESCRIPTION = (
     f"{FOOD_EMOJI} Рекомендации по питанию."
 )
 ARMS_PRODUCT_EDITABLE_DESCRIPTION = (
-    "<b>💪 ARMS PROTOCOL</b>\n\n"
+    "<b>💪 [[protocol:arms]]</b>\n\n"
     "Авторский тренировочный протокол для развития объёмных и "
     "пропорциональных рук.\n\n"
     "• Акцент на развитие бицепса и трицепса.\n"
@@ -96,22 +96,40 @@ ARMS_PRODUCT_EDITABLE_DESCRIPTION = (
     f"{FOOD_EMOJI} Рекомендации по питанию."
 )
 BUNDLE_PRODUCT_EDITABLE_DESCRIPTION = (
-    "<b>💎 ПОЛНЫЙ КОМПЛЕКТ ПРОТОКОЛОВ</b>\n\n"
+    "<b>💎 [[protocol:all]]</b>\n\n"
     "Комплексная система тренировок для развития мощного и "
     "пропорционального верха тела.\n\n"
     "<b>В комплект входят:</b>\n\n"
-    "🔙 BACK PROTOCOL — спина.\n\n"
-    "🔥 DELTS PROTOCOL — плечи.\n\n"
-    "💪 ARMS PROTOCOL — руки.\n\n"
+    "🔙 [[protocol:back]] — спина.\n\n"
+    "🔥 [[protocol:shoulders]] — плечи.\n\n"
+    "💪 [[protocol:arms]] — руки.\n\n"
     f"{PDF_EMOJI} Все три тренировочные программы в PDF.\n\n"
     f"{FOOD_EMOJI} Рекомендации по питанию."
 )
 
 PRODUCT_DESCRIPTION_TEMPLATES = {
-    "back": BACK_PRODUCT_DESCRIPTION,
-    "shoulders": DELTS_PRODUCT_DESCRIPTION,
-    "arms": ARMS_PRODUCT_DESCRIPTION,
-    "all": BUNDLE_PRODUCT_DESCRIPTION,
+    "back": BACK_PRODUCT_DESCRIPTION.replace(
+        "BACK PROTOCOL",
+        "[[protocol:back]]",
+    ),
+    "shoulders": DELTS_PRODUCT_DESCRIPTION.replace(
+        "DELTS PROTOCOL",
+        "[[protocol:shoulders]]",
+    ),
+    "arms": ARMS_PRODUCT_DESCRIPTION.replace(
+        "ARMS PROTOCOL",
+        "[[protocol:arms]]",
+    ),
+    "all": (
+        BUNDLE_PRODUCT_DESCRIPTION
+        .replace(
+            "ПОЛНЫЙ КОМПЛЕКТ ПРОТОКОЛОВ",
+            "[[protocol:all]]",
+        )
+        .replace("BACK PROTOCOL", "[[protocol:back]]")
+        .replace("DELTS PROTOCOL", "[[protocol:shoulders]]")
+        .replace("ARMS PROTOCOL", "[[protocol:arms]]")
+    ),
 }
 
 PURCHASE_REMINDER_TEXT = (
@@ -124,9 +142,9 @@ START_MESSAGE = (
     "Добро пожаловать в <b>SHURA.FITS</b> 🔥\n\n"
     "Здесь ты можешь приобрести авторские тренировочные протоколы "
     "для развития:\n\n"
-    "<b>BACK PROTOCOL ✌🏻</b>\n"
-    "<b>DELTS PROTOCOL 🌰</b>\n"
-    '<b>ARMS PROTOCOL <tg-emoji emoji-id="5204160122502263825">'
+    "<b>[[protocol:back]] ✌🏻</b>\n"
+    "<b>[[protocol:shoulders]] 🌰</b>\n"
+    '<b>[[protocol:arms]] <tg-emoji emoji-id="5204160122502263825">'
     "💪</tg-emoji></b>\n\n"
     "Это полноценные системы тренировок с продуманной методикой, "
     "биомеханикой, техникой упражнений и прогрессией нагрузок.\n\n"
@@ -148,6 +166,7 @@ GUIDE_UPSELL_TEXT = (
     "для тебя авторские тренировочные протоколы.\n\n"
     "В них уже продуманы упражнения, техника выполнения,\n"
     "биомеханика и прогрессия нагрузок.\n\n"
+    "[[protocol:back]] · [[protocol:shoulders]] · [[protocol:arms]]\n\n"
     "Выбирай свой протокол и начинай двигаться\n"
     "к результату!"
 )
@@ -221,7 +240,7 @@ MESSAGE_TEMPLATE_DEFINITIONS = {
         "section": "main",
     },
     "product_back": {
-        "label": "Описание BACK PROTOCOL",
+        "label": "Описание [[protocol:back]]",
         "default": BACK_PRODUCT_EDITABLE_DESCRIPTION,
         "legacy_default": BACK_PRODUCT_DESCRIPTION,
         "variables": {
@@ -231,7 +250,7 @@ MESSAGE_TEMPLATE_DEFINITIONS = {
         "section": "main",
     },
     "product_delts": {
-        "label": "Описание DELTS PROTOCOL",
+        "label": "Описание [[protocol:shoulders]]",
         "default": DELTS_PRODUCT_EDITABLE_DESCRIPTION,
         "legacy_default": DELTS_PRODUCT_DESCRIPTION,
         "variables": {
@@ -241,7 +260,7 @@ MESSAGE_TEMPLATE_DEFINITIONS = {
         "section": "main",
     },
     "product_arms": {
-        "label": "Описание ARMS PROTOCOL",
+        "label": "Описание [[protocol:arms]]",
         "default": ARMS_PRODUCT_EDITABLE_DESCRIPTION,
         "legacy_default": ARMS_PRODUCT_DESCRIPTION,
         "variables": {

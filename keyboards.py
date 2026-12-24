@@ -3,7 +3,7 @@ from typing import Optional
 from aiogram.types import InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import CHANNEL_LINK, CONTACT_URL
-from service.protocol_storage import PROTOCOL_NAMES, list_protocols
+from service.protocol_storage import PROTOCOL_CODES, list_protocols
 
 
 def start_keyboard():
@@ -53,19 +53,30 @@ def format_protocol_price(price: Optional[int]) -> str:
     return f"{price:,}".replace(",", " ") + " ₽"
 
 
+def _protocol_button_text(name: str, price: Optional[int]) -> str:
+    text = f"{name} | {format_protocol_price(price)}"
+    if len(text.encode("utf-16-le")) // 2 <= 64:
+        return text
+    return name
+
+
 async def protocols_keyboard():
     protocol_data = await list_protocols()
     prices = {
         protocol["code"]: protocol["price_rub"]
         for protocol in protocol_data
     }
+    names = {
+        protocol["code"]: protocol["name"]
+        for protocol in protocol_data
+    }
     kb = InlineKeyboardBuilder()
 
     kb.add(
         InlineKeyboardButton(
-            text=(
-                f"{PROTOCOL_NAMES['back']} | "
-                f"{format_protocol_price(prices.get('back'))}"
+            text=_protocol_button_text(
+                names["back"],
+                prices.get("back"),
             ),
             callback_data="protocol_back",
         )
@@ -73,9 +84,9 @@ async def protocols_keyboard():
 
     kb.add(
         InlineKeyboardButton(
-            text=(
-                f"{PROTOCOL_NAMES['shoulders']} | "
-                f"{format_protocol_price(prices.get('shoulders'))}"
+            text=_protocol_button_text(
+                names["shoulders"],
+                prices.get("shoulders"),
             ),
             callback_data="protocol_shoulders",
         )
@@ -83,9 +94,9 @@ async def protocols_keyboard():
 
     kb.add(
         InlineKeyboardButton(
-            text=(
-                f"{PROTOCOL_NAMES['arms']} | "
-                f"{format_protocol_price(prices.get('arms'))}"
+            text=_protocol_button_text(
+                names["arms"],
+                prices.get("arms"),
             ),
             callback_data="protocol_arms",
         )
@@ -93,9 +104,9 @@ async def protocols_keyboard():
 
     kb.add(
         InlineKeyboardButton(
-            text=(
-                f"{PROTOCOL_NAMES['all']} | "
-                f"{format_protocol_price(prices.get('all'))}"
+            text=_protocol_button_text(
+                names["all"],
+                prices.get("all"),
             ),
             callback_data="protocol_all",
         )
@@ -191,16 +202,23 @@ def group_invite_keyboard(groups: list[dict]):
     return kb.as_markup()
 
 
-def admin_keyboard():
+async def admin_keyboard():
+    protocols = {
+        protocol["code"]: protocol["name"]
+        for protocol in await list_protocols()
+    }
     kb = InlineKeyboardBuilder()
-    for text, callback_data in (
-        (PROTOCOL_NAMES["back"], "admin_protocol:back"),
-        (PROTOCOL_NAMES["shoulders"], "admin_protocol:shoulders"),
-        (PROTOCOL_NAMES["arms"], "admin_protocol:arms"),
-        (PROTOCOL_NAMES["all"], "admin_protocol:all"),
-        ("Управление гайдом", "admin_guide"),
-        ("Редактирование текстов", "mt:open"),
-    ):
+    entries = [
+        (protocols[code], f"admin_protocol:{code}")
+        for code in PROTOCOL_CODES
+    ]
+    entries.extend(
+        (
+            ("Управление гайдом", "admin_guide"),
+            ("Редактирование текстов", "mt:open"),
+        )
+    )
+    for text, callback_data in entries:
         kb.add(
             InlineKeyboardButton(
                 text=text,
@@ -332,6 +350,12 @@ def protocol_admin_keyboard(protocol_code: str):
             callback_data=f"admin_protocol_price:{protocol_code}",
         )
     )
+    kb.add(
+        InlineKeyboardButton(
+            text="Изменить название",
+            callback_data=f"admin_protocol_name:{protocol_code}",
+        )
+    )
     preview_text = (
         "👁 Предпросмотр комплекта"
         if protocol_code == "all"
@@ -347,6 +371,32 @@ def protocol_admin_keyboard(protocol_code: str):
         InlineKeyboardButton(
             text="◀️ Назад",
             callback_data="admin_back",
+        )
+    )
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def protocol_name_confirmation_keyboard(
+    protocol_code: str,
+    session_id: str,
+):
+    kb = InlineKeyboardBuilder()
+    kb.add(
+        InlineKeyboardButton(
+            text="Сохранить",
+            callback_data=(
+                f"admin_protocol_name_save:{protocol_code}:{session_id}"
+            ),
+            style="success",
+        )
+    )
+    kb.add(
+        InlineKeyboardButton(
+            text="Отмена",
+            callback_data=(
+                f"admin_protocol_name_cancel:{protocol_code}:{session_id}"
+            ),
         )
     )
     kb.adjust(1)

@@ -8,6 +8,8 @@ class AdminUploadState(StatesGroup):
 class AdminProtocolState(StatesGroup):
     waiting_for_materials = State()
     waiting_for_price = State()
+    waiting_for_name = State()
+    confirming_name = State()
 
 
 class AdminMessageTemplateState(StatesGroup):

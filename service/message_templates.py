@@ -22,6 +22,7 @@ from handlers.handlers_texts import (
     MESSAGE_TEMPLATE_DEFINITIONS,
     MONEY_EMOJI,
 )
+from service.protocol_storage import get_protocol_names
 
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,123 @@ _ALLOWED_TAGS = frozenset(
     }
 )
 _TEMPLATE_VARIABLE_IN_ATTRIBUTE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+_PROTOCOL_REFERENCE_PATTERN = re.compile(
+    r"\[\[protocol:(back|shoulders|arms|all)\]\]"
+)
+_LEGACY_PROTOCOL_NAMES = {
+    "back": "BACK PROTOCOL",
+    "shoulders": "DELTS PROTOCOL",
+    "arms": "ARMS PROTOCOL",
+    "all": "Купить всё",
+}
+
+
+def _transform_html_text(
+    content_html: str,
+    transform,
+) -> str:
+    """Transform visible HTML text while preserving tags and attributes."""
+    parts: list[str] = []
+    segment_start = 0
+    in_tag = False
+    quote: str | None = None
+
+    for index, character in enumerate(content_html):
+        if not in_tag:
+            if character == "<":
+                parts.append(transform(content_html[segment_start:index]))
+                segment_start = index
+                in_tag = True
+            continue
+
+        if quote is not None:
+            if character == quote:
+                quote = None
+        elif character in {"'", '"'}:
+            quote = character
+        elif character == ">":
+            parts.append(content_html[segment_start:index + 1])
+            segment_start = index + 1
+            in_tag = False
+
+    parts.append(transform(content_html[segment_start:]))
+    return "".join(parts)
+
+
+def _protocol_name_aliases(
+    protocol_names: Mapping[str, str] | None,
+) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    candidates = list(_LEGACY_PROTOCOL_NAMES.items())
+    if protocol_names is not None:
+        candidates.extend(protocol_names.items())
+
+    for code, name in candidates:
+        if code not in _LEGACY_PROTOCOL_NAMES or not isinstance(name, str):
+            continue
+        for alias in {name, escape(name, quote=False)}:
+            if not alias:
+                continue
+            existing = aliases.get(alias)
+            if existing is not None and existing != code:
+                ambiguous.add(alias)
+            else:
+                aliases[alias] = code
+
+    return {
+        alias: code
+        for alias, code in aliases.items()
+        if alias not in ambiguous
+    }
+
+
+def canonicalize_protocol_name_references(
+    content_html: str,
+    protocol_names: Mapping[str, str] | None = None,
+) -> str:
+    """Replace recognized product names in visible text with stable codes."""
+    aliases = _protocol_name_aliases(protocol_names)
+    if not aliases:
+        return content_html
+    pattern = re.compile(
+        "|".join(
+            rf"(?<!\w){re.escape(alias)}(?!\w)"
+            for alias in sorted(aliases, key=len, reverse=True)
+        )
+    )
+
+    def replace_text(text: str) -> str:
+        return pattern.sub(
+            lambda match: f"[[protocol:{aliases[match.group(0)]}]]",
+            text,
+        )
+
+    return _transform_html_text(content_html, replace_text)
+
+
+def resolve_protocol_name_references(
+    content_html: str,
+    protocol_names: Mapping[str, str] | None = None,
+    *,
+    html_context: bool = True,
+) -> str:
+    """Render stable product-code references with current SQLite names."""
+    names = dict(_LEGACY_PROTOCOL_NAMES)
+    if protocol_names is not None:
+        names.update(protocol_names)
+
+    def replace_text(text: str) -> str:
+        return _PROTOCOL_REFERENCE_PATTERN.sub(
+            lambda match: (
+                escape(names[match.group(1)], quote=False)
+                if html_context
+                else names[match.group(1)]
+            ),
+            text,
+        )
+
+    return _transform_html_text(content_html, replace_text)
 
 
 def _database_path() -> str:
@@ -223,12 +341,18 @@ def validate_template(template_key: str, content_html: str) -> set[str]:
 def validate_editable_template(
     template_key: str,
     content_html: str,
+    *,
+    protocol_names: Mapping[str, str] | None = None,
 ) -> None:
     """Validate the part admins edit, without allowing runtime placeholders."""
     if not isinstance(content_html, str):
         raise ValueError("Текст не должен быть пустым.")
+    content_to_validate = canonicalize_protocol_name_references(
+        content_html,
+        protocol_names,
+    )
     try:
-        parsed_fields = Formatter().parse(content_html)
+        parsed_fields = Formatter().parse(content_to_validate)
         has_fields = any(
             field_name is not None
             for _, field_name, _, _ in parsed_fields
@@ -239,7 +363,7 @@ def validate_editable_template(
         ) from error
     if has_fields:
         raise ValueError("Отправь только редактируемую часть сообщения.")
-    validate_template(template_key, content_html)
+    validate_template(template_key, content_to_validate)
 
 
 def _editable_content_from_legacy(
@@ -399,6 +523,37 @@ def _row_to_template(row: sqlite3.Row | None, template_key: str) -> dict[str, An
     }
 
 
+def _resolve_template_metadata(
+    template: dict[str, Any],
+    protocol_names: Mapping[str, str],
+) -> dict[str, Any]:
+    result = dict(template)
+    template_key = result["template_key"]
+    definition = _definition(template_key)
+    canonical_content = canonicalize_protocol_name_references(
+        result["content_html"],
+        protocol_names,
+    )
+    result["content_html"] = resolve_protocol_name_references(
+        canonical_content,
+        protocol_names,
+    )
+    result["is_custom"] = canonical_content != definition["default"]
+
+    for key in ("label", "default", "legacy_default"):
+        value = result.get(key)
+        if isinstance(value, str):
+            result[key] = resolve_protocol_name_references(
+                canonicalize_protocol_name_references(
+                    value,
+                    protocol_names,
+                ),
+                protocol_names,
+                html_context=key != "label",
+            )
+    return result
+
+
 async def get_template_info(template_key: str) -> dict[str, Any]:
     _definition(template_key)
 
@@ -415,15 +570,23 @@ async def get_template_info(template_key: str) -> dict[str, Any]:
         return _row_to_template(row, template_key)
 
     try:
-        return await asyncio.to_thread(_with_connection, operation)
+        info = await asyncio.to_thread(_with_connection, operation)
     except sqlite3.OperationalError as error:
         if "no such table" not in str(error).lower():
             raise
-        return _row_to_template(None, template_key)
+        info = _row_to_template(None, template_key)
+    return _resolve_template_metadata(
+        info,
+        await get_protocol_names(),
+    )
 
 
 async def get_template(template_key: str) -> str:
-    return (await get_template_info(template_key))["content_html"]
+    info = await get_template_info(template_key)
+    return canonicalize_protocol_name_references(
+        info["content_html"],
+        await get_protocol_names(),
+    )
 
 
 async def list_templates() -> list[dict[str, Any]]:
@@ -448,17 +611,22 @@ async def list_templates() -> list[dict[str, Any]]:
         ]
 
     try:
-        return await asyncio.to_thread(_with_connection, operation)
+        templates = await asyncio.to_thread(_with_connection, operation)
     except sqlite3.OperationalError as error:
         if "no such table" not in str(error).lower():
             raise
-        return [
+        templates = [
             {
                 **definition,
                 **_row_to_template(None, template_key),
             }
             for template_key, definition in MESSAGE_TEMPLATE_DEFINITIONS.items()
         ]
+    protocol_names = await get_protocol_names()
+    return [
+        _resolve_template_metadata(template, protocol_names)
+        for template in templates
+    ]
 
 
 async def save_template(
@@ -468,7 +636,16 @@ async def save_template(
 ) -> dict[str, Any]:
     if type(updated_by) is not int or updated_by <= 0:
         raise ValueError("Некорректный Telegram ID администратора.")
-    validate_editable_template(template_key, content_html)
+    protocol_names = await get_protocol_names()
+    validate_editable_template(
+        template_key,
+        content_html,
+        protocol_names=protocol_names,
+    )
+    content_html = canonicalize_protocol_name_references(
+        content_html,
+        protocol_names,
+    )
 
     def operation(connection: sqlite3.Connection) -> dict[str, Any]:
         connection.execute("BEGIN IMMEDIATE")
@@ -508,7 +685,8 @@ async def save_template(
             connection.rollback()
             raise
 
-    return await asyncio.to_thread(_with_connection, operation)
+    info = await asyncio.to_thread(_with_connection, operation)
+    return _resolve_template_metadata(info, await get_protocol_names())
 
 
 async def restore_default_template(
@@ -535,9 +713,9 @@ def sample_template_values(template_key: str) -> dict[str, str]:
             "💰 <b>Стоимость комплекта: 2 500 ₽</b>\n\n"
             "<b>🔥 Твоя экономия: 500 ₽</b>"
         ),
-        "product_name": "BACK PROTOCOL",
+        "product_name": "Название протокола",
         "amount": "1 590 ₽",
-        "group_name": "BACK PROTOCOL",
+        "group_name": "Название группы",
         "legal_block": legal_notice_html(),
     }
     return {
@@ -550,6 +728,8 @@ def render_template_content(
     template_key: str,
     content_html: str,
     values: Mapping[str, object] | None = None,
+    *,
+    protocol_names: Mapping[str, str] | None = None,
 ) -> str:
     found_variables = validate_template(template_key, content_html)
     definition = _definition(template_key)
@@ -579,6 +759,13 @@ def render_template_content(
         rendered = content_html.format_map(escaped_values)
     except (KeyError, ValueError) as error:
         raise ValueError("Не удалось подставить данные в шаблон.") from error
+    rendered = resolve_protocol_name_references(
+        canonicalize_protocol_name_references(
+            rendered,
+            protocol_names,
+        ),
+        protocol_names,
+    )
     visible_length = _validate_html(rendered)
     if visible_length > MAX_TEMPLATE_LENGTH:
         raise ValueError(
@@ -591,8 +778,18 @@ def render_editable_template_content(
     template_key: str,
     content_html: str,
     values: Mapping[str, object] | None = None,
+    *,
+    protocol_names: Mapping[str, str] | None = None,
 ) -> str:
-    validate_editable_template(template_key, content_html)
+    content_html = canonicalize_protocol_name_references(
+        content_html,
+        protocol_names,
+    )
+    validate_editable_template(
+        template_key,
+        content_html,
+        protocol_names=protocol_names,
+    )
     definition = _definition(template_key)
     values = dict(values or {})
     unexpected = set(values) - set(definition["variables"])
@@ -672,6 +869,13 @@ def render_editable_template_content(
         else [body, *blocks]
     )
     rendered = "\n\n".join(part for part in ordered_parts if part)
+    rendered = resolve_protocol_name_references(
+        canonicalize_protocol_name_references(
+            rendered,
+            protocol_names,
+        ),
+        protocol_names,
+    )
     visible_length = _validate_html(rendered)
     if visible_length > MAX_TEMPLATE_LENGTH:
         raise ValueError(
@@ -683,12 +887,15 @@ def render_editable_template_content(
 def render_default_template(
     template_key: str,
     values: Mapping[str, object] | None = None,
+    *,
+    protocol_names: Mapping[str, str] | None = None,
 ) -> str:
     definition = _definition(template_key)
     return render_editable_template_content(
         template_key,
         definition["default"],
         values,
+        protocol_names=protocol_names,
     )
 
 
@@ -697,6 +904,7 @@ async def render_template(
     values: Mapping[str, object] | None = None,
 ) -> str:
     _definition(template_key)
+    protocol_names = await get_protocol_names()
     try:
         info = await get_template_info(template_key)
         if info["has_legacy_content"]:
@@ -706,20 +914,27 @@ async def render_template(
                     template_key,
                     definition["default"],
                     values,
+                    protocol_names=protocol_names,
                 )
             return render_template_content(
                 template_key,
                 info["legacy_content_html"],
                 values,
+                protocol_names=protocol_names,
             )
         return render_editable_template_content(
             template_key,
             info["content_html"],
             values,
+            protocol_names=protocol_names,
         )
     except Exception:
         logger.exception(
             "Could not render editable message template %s; using default",
             template_key,
         )
-        return render_default_template(template_key, values)
+        return render_default_template(
+            template_key,
+            values,
+            protocol_names=protocol_names,
+        )

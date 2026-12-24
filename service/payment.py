@@ -26,8 +26,10 @@ from service.protocol_materials import (
 )
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
-    PROTOCOL_NAMES,
+    PROTOCOL_CODES,
     get_protocol,
+    get_protocol_name,
+    get_protocol_names,
     get_protocol_materials,
     persist_material_file_identities,
 )
@@ -56,17 +58,18 @@ def _is_template_parse_error(error: TelegramBadRequest) -> bool:
     )
 
 
-def _delivery_success_values(protocol_code: str) -> dict[str, str]:
+async def _delivery_success_values(protocol_code: str) -> dict[str, str]:
+    protocol_names = await get_protocol_names()
     if protocol_code == "all":
         return {
             "product_name": (
-                f"интенсивы {PROTOCOL_NAMES['back']}, "
-                f"{PROTOCOL_NAMES['shoulders']} и {PROTOCOL_NAMES['arms']}"
+                f"интенсивы {protocol_names['back']}, "
+                f"{protocol_names['shoulders']} и {protocol_names['arms']}"
             )
         }
     return {
         "product_name": (
-            f"материалы интенсива «{PROTOCOL_NAMES[protocol_code]}»"
+            f"материалы интенсива «{protocol_names[protocol_code]}»"
         )
     }
 
@@ -74,7 +77,7 @@ def _delivery_success_values(protocol_code: str) -> dict[str, str]:
 async def delivery_success_text(protocol_code: str) -> str:
     return await render_template(
         "payment_success",
-        _delivery_success_values(protocol_code),
+        await _delivery_success_values(protocol_code),
     )
 
 
@@ -144,11 +147,12 @@ class PaymentService:
             raise PaymentUnavailable("Для протокола не установлена цена.")
 
         raw_snapshot = {}
+        protocol_names = await get_protocol_names()
         for code in codes:
             materials = await get_protocol_materials(code)
             if not materials:
                 raise PaymentUnavailable(
-                    f"Материалы протокола «{PROTOCOL_NAMES[code]}» "
+                    f"Материалы протокола «{protocol_names[code]}» "
                     "пока недоступны."
                 )
             raw_snapshot[code] = materials
@@ -180,6 +184,7 @@ class PaymentService:
         user_id: int,
         protocol_code: str,
         amount_rub: int,
+        protocol_name: str,
     ) -> dict:
         return {
             "amount": {
@@ -192,9 +197,7 @@ class PaymentService:
                 "return_url": self._return_url(),
             },
             "capture": True,
-            "description": (
-                f"Протокол «{PROTOCOL_NAMES[protocol_code]}»"
-            ),
+            "description": f"Протокол «{protocol_name}»",
             "metadata": {
                 "order_id": order_id,
                 "user_id": str(user_id),
@@ -229,6 +232,7 @@ class PaymentService:
         amount_rub, materials, delivery_materials = (
             await self._material_snapshot(protocol_code, bot)
         )
+        protocol_name = await get_protocol_name(protocol_code)
         order_id = uuid.uuid4().hex
         try:
             return await payment_storage.create_order(
@@ -239,7 +243,11 @@ class PaymentService:
                 materials=materials,
                 idempotency_key=uuid.uuid4().hex,
                 request_payload=self._request_payload(
-                    order_id, user_id, protocol_code, amount_rub,
+                    order_id,
+                    user_id,
+                    protocol_code,
+                    amount_rub,
+                    protocol_name,
                 ),
                 delivery_materials=delivery_materials,
             )
@@ -258,7 +266,7 @@ class PaymentService:
         protocol_code: str,
         bot: Optional[Bot] = None,
     ) -> dict:
-        if protocol_code not in PROTOCOL_NAMES:
+        if protocol_code not in PROTOCOL_CODES:
             raise ValueError("Unknown protocol")
         if bot is not None:
             self._active_bot = bot
@@ -810,7 +818,7 @@ class PaymentService:
 
             try:
                 if not delivery["notice_sent"]:
-                    success_values = _delivery_success_values(
+                    success_values = await _delivery_success_values(
                         delivery["protocol_code"]
                     )
                     default_text = render_default_template(

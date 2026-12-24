@@ -41,7 +41,7 @@ async def show_my_groups(callback: types.CallbackQuery):
         )
         return
 
-    configured = configured_groups_for_purchases(purchased_codes)
+    configured = await configured_groups_for_purchases(purchased_codes)
     if not configured:
         await callback.message.answer(
             await render_template("group_access_not_configured"),

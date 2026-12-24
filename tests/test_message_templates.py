@@ -25,6 +25,7 @@ from service.message_templates import (
     validate_template,
     validate_editable_template,
 )
+from service.protocol_storage import set_protocol_name
 from service.states import AdminMessageTemplateState, AdminProtocolState
 
 
@@ -343,7 +344,7 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             rendered,
-            MESSAGE_TEMPLATE_DEFINITIONS["guide_upsell"]["default"],
+            render_default_template("guide_upsell"),
         )
 
     async def test_final_rendered_html_is_validated_and_length_checked(self):
@@ -451,6 +452,58 @@ class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
         else:
             os.environ["PROTOCOL_DB_PATH"] = self.previous_db_path
         self.temp_dir.cleanup()
+
+    async def test_protocol_name_references_keep_html_attributes_and_premium_emoji(
+        self,
+    ):
+        custom_html = (
+            "<b>BACK PROTOCOL</b> and BACK PROTOCOLS.\n"
+            '<a href="https://example.org/BACK%20PROTOCOL">'
+            "BACK PROTOCOL</a>\n"
+            '<tg-emoji emoji-id="5204160122502263825">💪</tg-emoji>'
+        )
+        await save_template("guide_upsell", "temporary copy", 1001)
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            connection.execute(
+                """
+                UPDATE message_templates
+                SET editable_content_html = ?
+                WHERE template_key = ?
+                """,
+                (custom_html, "guide_upsell"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        await set_protocol_name("back", "Back & Strong")
+        info = await get_template_info("guide_upsell")
+        self.assertIn("<b>Back &amp; Strong</b>", info["content_html"])
+        self.assertIn("BACK PROTOCOLS", info["content_html"])
+        self.assertIn(
+            '<a href="https://example.org/BACK%20PROTOCOL">'
+            "Back &amp; Strong</a>",
+            info["content_html"],
+        )
+        premium_emoji = (
+            '<tg-emoji emoji-id="5204160122502263825">💪</tg-emoji>'
+        )
+        self.assertIn(premium_emoji, info["content_html"])
+        self.assertNotIn("[[protocol:", info["content_html"])
+
+        callback = fake_callback("mt:edit:guide_upsell")
+        state = MemoryState()
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.edit_message_template(callback, state)
+        self.assertIn(
+            "<b>Back &amp; Strong</b>",
+            callback.message.answer.await_args_list[0].args[0],
+        )
+        self.assertIn(
+            premium_emoji,
+            callback.message.answer.await_args_list[0].args[0],
+        )
 
     async def test_preview_then_confirm_saves_template(self):
         state = MemoryState()

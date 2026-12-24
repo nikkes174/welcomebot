@@ -25,12 +25,14 @@ from service.message_templates import (
 )
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
-    PROTOCOL_NAMES,
     get_protocol,
+    get_protocol_name,
+    get_protocol_names,
     get_protocol_materials,
     initialize_protocol_storage,
     persist_material_file_identities,
     replace_protocol_materials,
+    set_protocol_name,
     set_protocol_price,
 )
 
@@ -161,10 +163,10 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["payment_method_data"], {"type": "sbp"})
             self.assertEqual(
                 payload["description"],
-                f"Протокол «{PROTOCOL_NAMES[code]}»",
+                f"Протокол «{(await get_protocol(code))['name']}»",
             )
             self.assertIn(
-                PROTOCOL_NAMES[code],
+                (await get_protocol(code))["name"],
                 await delivery_success_text(code),
             )
             self.assertTrue(payload["capture"])
@@ -181,16 +183,29 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
                         await self.service.has_access(user_id, other_code)
                     )
 
+    async def test_renamed_protocol_appears_in_new_payment_and_keeps_purchase(self):
+        await set_protocol_name("back", "Back Prime")
+        order = await self.service.create_payment(515, "back")
+        payload = self.provider.create_calls[-1][0]
+        self.assertEqual(payload["description"], "Протокол «Back Prime»")
+        self.assertIn("Back Prime", await delivery_success_text("back"))
+
+        await self._pay_order(order)
+        self.assertTrue(await self.service.has_access(515, "back"))
+        await set_protocol_name("back", "Back Prime 2")
+        self.assertTrue(await self.service.has_access(515, "back"))
+
     async def test_bundle_grants_and_delivers_protocols_in_fixed_order(self):
         order = await self.service.create_payment(200, "all")
         self.assertEqual(order["amount_rub"], 4990)
         self.assertEqual(
             self.provider.create_calls[-1][0]["description"],
-            f"Протокол «{PROTOCOL_NAMES['all']}»",
+            f"Протокол «{(await get_protocol('all'))['name']}»",
         )
+        protocol_names = await get_protocol_names()
         for code in INDIVIDUAL_PROTOCOL_CODES:
             self.assertIn(
-                PROTOCOL_NAMES[code],
+                protocol_names[code],
                 await delivery_success_text("all"),
             )
         self.assertEqual(
@@ -918,13 +933,14 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             await self._pay_order(order, bot=bot)
             await self._wait_for_jobs()
 
+        protocol_name = await get_protocol_name("back")
         self.assertEqual(
             bot.send_message.await_args_list[0].args[1],
             render_default_template(
                 "payment_success",
                 {
                     "product_name": (
-                        f"материалы интенсива «{PROTOCOL_NAMES['back']}»"
+                        f"материалы интенсива «{protocol_name}»"
                     )
                 },
             ),
@@ -964,11 +980,12 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         await self._pay_order(order, bot=bot)
         await self._wait_for_jobs()
 
+        protocol_name = await get_protocol_name("back")
         self.assertEqual(bot.send_message.await_count, 2)
         self.assertEqual(
             bot.send_message.await_args_list[0].args[1],
             "<b>Личный текст</b>\n\nК отправке готовы "
-            f"материалы интенсива «{PROTOCOL_NAMES['back']}».",
+            f"материалы интенсива «{protocol_name}».",
         )
         self.assertEqual(
             bot.send_message.await_args_list[1].args[1],
@@ -976,7 +993,7 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
                 "payment_success",
                 {
                     "product_name": (
-                        f"материалы интенсива «{PROTOCOL_NAMES['back']}»"
+                        f"материалы интенсива «{protocol_name}»"
                     )
                 },
             ),

@@ -16,7 +16,11 @@ from handlers.handlers_texts import GROUP_ACCESS_MESSAGE
 from keyboards import group_invite_keyboard
 from service import payment_storage
 from service.message_templates import render_template
-from service.protocol_storage import INDIVIDUAL_PROTOCOL_CODES, PROTOCOL_NAMES
+from service.protocol_storage import (
+    INDIVIDUAL_PROTOCOL_CODES,
+    get_protocol_name,
+    get_protocol_names,
+)
 
 
 GROUP_CHAT_IDS = {
@@ -33,17 +37,25 @@ INVITE_LINK_INVALID_MARKERS = (
     "invite link expired",
 )
 GROUP_TITLE_CACHE_TTL_SECONDS = 15 * 60
+TELEGRAM_INVITE_LINK_NAME_LIMIT = 32
 
 invite_link_locks = defaultdict(asyncio.Lock)
 group_title_locks = defaultdict(asyncio.Lock)
 group_title_cache: dict[int, tuple[str, float]] = {}
 
 
-def configured_groups() -> list[dict]:
+def _invite_link_name(protocol_name: str) -> str:
+    return (
+        f"Протокол: {protocol_name}"
+    )[:TELEGRAM_INVITE_LINK_NAME_LIMIT]
+
+
+async def configured_groups() -> list[dict]:
+    names = await get_protocol_names()
     return [
         {
             "protocol_code": code,
-            "name": PROTOCOL_NAMES[code],
+            "name": names[code],
             "chat_id": GROUP_CHAT_IDS[code],
         }
         for code in INDIVIDUAL_PROTOCOL_CODES
@@ -66,7 +78,9 @@ async def get_group_title(bot: Bot, protocol_code: str) -> Optional[str]:
     if chat_id is None:
         return None
 
-    fallback_title = PROTOCOL_NAMES[protocol_code]
+    fallback_title = await get_protocol_name(protocol_code)
+    if fallback_title is None:
+        fallback_title = protocol_code
     cached = group_title_cache.get(chat_id)
     now = time.monotonic()
     if (
@@ -134,13 +148,13 @@ async def get_user_purchased_protocols(user_id: int) -> tuple[str, ...]:
     return tuple(purchased)
 
 
-def configured_groups_for_purchases(
+async def configured_groups_for_purchases(
     purchased_codes: tuple[str, ...],
 ) -> list[dict]:
     purchased = set(purchased_codes)
     groups = []
     seen_chat_ids = set()
-    for group in configured_groups():
+    for group in await configured_groups():
         if (
             group["protocol_code"] in purchased
             and group["chat_id"] not in seen_chat_ids
@@ -170,6 +184,7 @@ async def get_or_create_invite_link(
     chat_id = GROUP_CHAT_IDS[protocol_code]
     if chat_id is None:
         return None
+    protocol_name = await get_protocol_name(protocol_code) or protocol_code
 
     async with invite_link_locks[chat_id]:
         cached_link = await payment_storage.get_group_invite_link(chat_id)
@@ -178,7 +193,7 @@ async def get_or_create_invite_link(
                 refreshed = await bot.edit_chat_invite_link(
                     chat_id=chat_id,
                     invite_link=cached_link,
-                    name=f"Протокол: {PROTOCOL_NAMES[protocol_code]}",
+                    name=_invite_link_name(protocol_name),
                     creates_join_request=True,
                 )
             except TelegramBadRequest as error:
@@ -201,7 +216,7 @@ async def get_or_create_invite_link(
 
         created = await bot.create_chat_invite_link(
             chat_id=chat_id,
-            name=f"Протокол: {PROTOCOL_NAMES[protocol_code]}",
+            name=_invite_link_name(protocol_name),
             creates_join_request=True,
         )
         invite_link = _invite_link_from_response(created)
@@ -222,7 +237,7 @@ async def create_user_invite_links(
     purchased_codes: tuple[str, ...],
 ) -> list[dict]:
     result = []
-    groups = configured_groups_for_purchases(purchased_codes)
+    groups = await configured_groups_for_purchases(purchased_codes)
     titles = await get_configured_group_titles(
         bot,
         tuple(group["protocol_code"] for group in groups),
@@ -245,7 +260,7 @@ async def create_user_invite_links(
                     **group,
                     "name": titles.get(
                         group["protocol_code"],
-                        PROTOCOL_NAMES[group["protocol_code"]],
+                        group["name"],
                     ),
                     "invite_link": invite_link,
                 }
@@ -285,7 +300,7 @@ async def check_group_permissions(
     bot: Bot,
     bot_id: Optional[int] = None,
 ) -> None:
-    groups = configured_groups()
+    groups = await configured_groups()
     if not groups:
         logging.info("No private group IDs configured; group access is disabled.")
         return

@@ -26,8 +26,8 @@ from service.payment import (
 )
 from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
-    PROTOCOL_NAMES,
     get_protocol,
+    get_protocol_name,
     get_protocol_materials,
     list_protocols,
 )
@@ -102,7 +102,8 @@ async def select_protocol(callback: types.CallbackQuery):
     protocol = await get_protocol(protocol_code)
     if protocol is None:
         await callback.message.answer(
-            f"Интенсив «{PROTOCOL_NAMES[protocol_code]}» сейчас недоступен."
+            f"Интенсив «{await get_protocol_name(protocol_code)}» "
+            "сейчас недоступен."
         )
         return
 
@@ -220,8 +221,9 @@ async def start_protocol_payment(callback: types.CallbackQuery):
             callback.bot,
         )
     except PaymentAlreadyPurchased:
+        protocol_name = await get_protocol_name(protocol_code)
         await callback.message.answer(
-            f"Интенсив «{PROTOCOL_NAMES[protocol_code]}» уже приобретён. "
+            f"Интенсив «{protocol_name}» уже приобретён. "
             "Можно получить материалы ещё раз.",
             reply_markup=protocol_detail_keyboard(
                 protocol_code,
@@ -284,9 +286,10 @@ async def start_protocol_payment(callback: types.CallbackQuery):
             )
 
     confirmation_url = order.get("confirmation_url")
+    protocol_name = await get_protocol_name(protocol_code)
     if not confirmation_url:
         await callback.message.answer(
-            f"Платёж для интенсива «{PROTOCOL_NAMES[protocol_code]}» "
+            f"Платёж для интенсива «{protocol_name}» "
             "создан и проверяется. Ссылка появится после ответа "
             "платёжной системы; повторное списание не создавалось."
         )
@@ -296,7 +299,7 @@ async def start_protocol_payment(callback: types.CallbackQuery):
         await render_template(
             "payment_prompt",
             {
-                "product_name": PROTOCOL_NAMES[protocol_code],
+                "product_name": protocol_name,
                 "amount": format_protocol_price(order["amount_rub"]),
                 "legal_block": _purchase_agreement_text(),
             },
@@ -325,15 +328,16 @@ async def redeliver_protocol(callback: types.CallbackQuery):
         protocol_code,
         callback.bot,
     )
+    protocol_name = await get_protocol_name(protocol_code)
     if delivery is None:
         await callback.message.answer(
-            f"Покупка интенсива «{PROTOCOL_NAMES[protocol_code]}» не найдена.",
+            f"Покупка интенсива «{protocol_name}» не найдена.",
             reply_markup=await protocols_keyboard(),
         )
         return
     await callback.message.answer(
         f"Повторно отправляю материалы интенсива "
-        f"«{PROTOCOL_NAMES[protocol_code]}»."
+        f"«{protocol_name}»."
     )
 
 

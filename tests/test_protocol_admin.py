@@ -42,13 +42,15 @@ from service.scheduled_messages_storage import (
 from service.free_guide import GuideDeliveryResult
 from service.protocol_materials import extract_material
 from service.protocol_storage import (
-    PROTOCOL_NAMES,
     get_bundle_materials,
     get_protocol,
+    get_protocol_name,
+    get_protocol_names,
     get_protocol_materials,
     initialize_protocol_storage,
     persist_material_file_identities,
     replace_protocol_materials,
+    set_protocol_name,
     set_protocol_price,
 )
 from service.states import AdminProtocolState, AdminUploadState
@@ -201,6 +203,173 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await set_protocol_price("back", invalid_price)
         self.assertEqual((await get_protocol("back"))["price_rub"], 1590)
+
+    async def test_protocol_names_persist_without_changing_price_or_materials(self):
+        materials = [
+            {"type": "text", "text": "existing material", "entities": []}
+        ]
+        await set_protocol_price("back", 1590)
+        await replace_protocol_materials("back", materials)
+
+        await set_protocol_name("back", "Спина Prime")
+
+        protocol = await get_protocol("back")
+        self.assertEqual(protocol["name"], "Спина Prime")
+        self.assertEqual(protocol["price_rub"], 1590)
+        self.assertEqual(protocol["materials"], materials)
+        await initialize_protocol_storage()
+        self.assertEqual(await get_protocol_name("back"), "Спина Prime")
+        self.assertEqual((await get_protocol_names())["back"], "Спина Prime")
+        self.assertEqual((await get_protocol("back"))["materials"], materials)
+
+    async def test_protocol_name_validation_and_duplicate_protection(self):
+        for invalid_name in ("", " " * 2, "x" * 51, "Line\nbreak", "Tab\tname"):
+            with self.subTest(invalid_name=invalid_name):
+                with self.assertRaises(ValueError):
+                    await set_protocol_name("back", invalid_name)
+
+        await set_protocol_name("back", "Custom Back")
+        with self.assertRaisesRegex(ValueError, "разные названия"):
+            await set_protocol_name("shoulders", "custom back")
+        self.assertEqual(await get_protocol_name("back"), "Custom Back")
+        self.assertEqual(await get_protocol_name("shoulders"), "DELTS PROTOCOL")
+
+    async def test_admin_name_confirmation_saves_and_refreshes_protocol_menu(self):
+        state = MemoryState()
+        start_callback = fake_callback("admin_protocol_name:back")
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.start_protocol_name(start_callback, state)
+        self.assertIn(
+            "Текущее название: BACK PROTOCOL",
+            start_callback.message.answer.await_args.args[0],
+        )
+        self.assertEqual(
+            state.current_state,
+            AdminProtocolState.waiting_for_name.state,
+        )
+
+        input_message = fake_message(text="Спина & Сила")
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.receive_protocol_name(input_message, state)
+        self.assertEqual(
+            state.current_state,
+            AdminProtocolState.confirming_name.state,
+        )
+        preview_args = input_message.answer.await_args
+        self.assertIn("Спина & Сила", preview_args.args[0])
+        save_button, cancel_button = [
+            row[0]
+            for row in preview_args.kwargs["reply_markup"].inline_keyboard
+        ]
+        self.assertEqual(save_button.text, "Сохранить")
+        self.assertEqual(cancel_button.text, "Отмена")
+        self.assertTrue(
+            save_button.callback_data.startswith(
+                "admin_protocol_name_save:back:"
+            )
+        )
+
+        saved_message = fake_message()
+        save_callback = fake_callback(
+            save_button.callback_data,
+            message=saved_message,
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.save_protocol_name(save_callback, state)
+        self.assertEqual(await get_protocol_name("back"), "Спина & Сила")
+        self.assertIsNone(state.current_state)
+        self.assertIn(
+            "Интенсив: Спина & Сила",
+            saved_message.answer.await_args.args[0],
+        )
+        menu_buttons = [
+            button
+            for row in saved_message.answer.await_args.kwargs[
+                "reply_markup"
+            ].inline_keyboard
+            for button in row
+        ]
+        self.assertIn(
+            ("Изменить название", "admin_protocol_name:back"),
+            [(button.text, button.callback_data) for button in menu_buttons],
+        )
+
+    async def test_regular_user_cannot_start_protocol_name_edit(self):
+        state = MemoryState()
+        callback = fake_callback(
+            "admin_protocol_name:back",
+            user_id=2002,
+        )
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.start_protocol_name(callback, state)
+        callback.answer.assert_awaited_once()
+        self.assertIsNone(state.current_state)
+        self.assertEqual(await get_protocol_name("back"), "BACK PROTOCOL")
+
+    async def test_renamed_names_flow_to_start_buttons_cards_and_admin_menu(self):
+        new_names = {
+            "back": "Back & Strong",
+            "shoulders": "Delts Max",
+            "arms": "Arms Plus",
+            "all": "All Access",
+        }
+        for code, name in new_names.items():
+            await set_protocol_name(code, name)
+
+        start_message = fake_message()
+        await user_handlers.start(start_message)
+        for code in ("back", "shoulders", "arms"):
+            self.assertIn(
+                new_names[code].replace("&", "&amp;"),
+                start_message.answer.await_args.args[0],
+            )
+
+        protocol_markup = await protocols_keyboard()
+        self.assertEqual(
+            [row[0].text.split(" | ", 1)[0] for row in protocol_markup.inline_keyboard[:4]],
+            [new_names[code] for code in ("back", "shoulders", "arms", "all")],
+        )
+        self.assertEqual(
+            [row[0].callback_data for row in protocol_markup.inline_keyboard[:4]],
+            [
+                "protocol_back",
+                "protocol_shoulders",
+                "protocol_arms",
+                "protocol_all",
+            ],
+        )
+
+        for code in ("back", "shoulders", "arms", "all"):
+            message = fake_message()
+            await select_protocol(
+                fake_callback(f"protocol_{code}", message=message)
+            )
+            description = message.answer.await_args.args[0]
+            self.assertIn(new_names[code].replace("&", "&amp;"), description)
+            included_codes = (
+                ("back", "shoulders", "arms")
+                if code == "all"
+                else (code,)
+            )
+            for individual_code in included_codes:
+                self.assertIn(
+                    new_names[individual_code].replace("&", "&amp;"),
+                    description,
+                )
+
+        admin_message = fake_message()
+        with patch.object(admin_handlers, "ADMINS", [1001]):
+            await admin_handlers.admin_panel(admin_message, MemoryState())
+        admin_keyboard_names = [
+            row[0].text
+            for row in admin_message.answer.await_args.kwargs[
+                "reply_markup"
+            ].inline_keyboard[:4]
+        ]
+        self.assertEqual(
+            admin_keyboard_names,
+            [new_names[code] for code in ("back", "shoulders", "arms", "all")],
+        )
 
     async def test_client_keyboard_uses_fresh_prices(self):
         unpriced = await protocols_keyboard()
@@ -647,6 +816,18 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             (
                 AdminProtocolState.waiting_for_price.state,
                 {"protocol_code": "back", "price_id": "price-draft"},
+            ),
+            (
+                AdminProtocolState.waiting_for_name.state,
+                {"protocol_code": "back", "name_session_id": "name-draft"},
+            ),
+            (
+                AdminProtocolState.confirming_name.state,
+                {
+                    "protocol_code": "back",
+                    "name_session_id": "name-draft",
+                    "candidate_protocol_name": "Not saved",
+                },
             ),
             (admin_handlers.AdminUploadState.waiting_for_file.state, {}),
         )
@@ -1135,7 +1316,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                     "back": "<b>🔙 BACK PROTOCOL</b>",
                     "shoulders": "<b>🔥 DELTS PROTOCOL</b>",
                     "arms": "<b>💪 ARMS PROTOCOL</b>",
-                    "all": "<b>💎 ПОЛНЫЙ КОМПЛЕКТ ПРОТОКОЛОВ</b>",
+                    "all": "<b>💎 Купить всё</b>",
                 }
                 for code in ("back", "shoulders", "arms", "all"):
                     message = fake_message()
@@ -1279,6 +1460,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Твоя экономия", missing_price_text)
 
     async def test_payment_callback_uses_provider_confirmation_url(self):
+        await set_protocol_name("back", "Back Momentum")
         message = fake_message()
         callback = fake_callback(
             "protocol_pay:back",
@@ -1300,7 +1482,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         callback.answer.assert_awaited_once_with()
         message.answer.assert_awaited_once()
         self.assertIn(
-            "Интенсив: BACK PROTOCOL",
+            "Интенсив: Back Momentum",
             message.answer.await_args.args[0],
         )
         self.assertIn(
@@ -1369,6 +1551,45 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             ].is_disabled
         )
         self.assertIsNone(await get_marketing_consent_status(1001))
+
+    async def test_existing_purchase_and_redelivery_messages_use_current_name(
+        self,
+    ):
+        await set_protocol_name("back", "Back Momentum")
+        already_purchased_message = fake_message()
+        purchased_callback = fake_callback(
+            "protocol_pay:back",
+            message=already_purchased_message,
+        )
+        with (
+            patch.object(admin_handlers, "ADMINS", [1001]),
+            patch.object(
+                user_handlers.payment_service,
+                "create_payment",
+                AsyncMock(side_effect=user_handlers.PaymentAlreadyPurchased),
+            ),
+        ):
+            await user_handlers.start_protocol_payment(purchased_callback)
+        self.assertIn(
+            "Интенсив «Back Momentum» уже приобретён.",
+            already_purchased_message.answer.await_args.args[0],
+        )
+
+        redelivery_message = fake_message()
+        redelivery_callback = fake_callback(
+            "protocol_redeliver:back",
+            message=redelivery_message,
+        )
+        with patch.object(
+            user_handlers.payment_service,
+            "request_redelivery",
+            AsyncMock(return_value=None),
+        ):
+            await user_handlers.redeliver_protocol(redelivery_callback)
+        self.assertIn(
+            "Покупка интенсива «Back Momentum» не найдена.",
+            redelivery_message.answer.await_args.args[0],
+        )
 
     async def test_product_cards_do_not_include_legal_agreements(self):
         await set_protocol_price("back", 1290)
@@ -1667,6 +1888,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             "для тебя авторские тренировочные протоколы.\n\n"
             "В них уже продуманы упражнения, техника выполнения,\n"
             "биомеханика и прогрессия нагрузок.\n\n"
+            "BACK PROTOCOL · DELTS PROTOCOL · ARMS PROTOCOL\n\n"
             "Выбирай свой протокол и начинай двигаться\n"
             "к результату!",
         )

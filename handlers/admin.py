@@ -24,6 +24,7 @@ from keyboards import (
     message_template_review_keyboard,
     message_templates_keyboard,
     protocol_admin_keyboard,
+    protocol_name_confirmation_keyboard,
     protocol_price_cancel_keyboard,
     protocol_upload_keyboard,
 )
@@ -36,6 +37,7 @@ from service.protocol_materials import (
 )
 from service.message_templates import (
     MAX_TEMPLATE_LENGTH,
+    canonicalize_protocol_name_references,
     get_template_info,
     legal_notice_html,
     list_templates,
@@ -50,14 +52,17 @@ from service.protocol_storage import (
     INDIVIDUAL_PROTOCOL_CODES,
     MAX_SQLITE_INTEGER,
     PROTOCOL_CODES,
-    PROTOCOL_NAMES,
     get_protocol,
+    get_protocol_name,
+    get_protocol_names,
     get_protocol_materials,
     get_bundle_materials,
     list_protocols,
     persist_material_file_identities,
     replace_protocol_materials,
+    set_protocol_name,
     set_protocol_price,
+    validate_protocol_name,
 )
 from service.states import (
     AdminMessageTemplateState,
@@ -183,7 +188,7 @@ async def _show_protocol_menu(message: types.Message):
         status = "заполнен" if is_ready else "не заполнен"
         lines.extend(
             (
-                PROTOCOL_NAMES[code],
+                protocol["name"],
                 f"Цена: {_admin_price(protocol['price_rub'])}",
                 f"Материалов: {count}",
                 f"Статус: {status}",
@@ -192,7 +197,7 @@ async def _show_protocol_menu(message: types.Message):
         )
     await message.answer(
         "\n".join(lines).rstrip(),
-        reply_markup=admin_keyboard(),
+        reply_markup=await admin_keyboard(),
     )
 
 
@@ -204,7 +209,7 @@ async def _show_protocol(message: types.Message, code: str):
 
     materials = await get_protocol_materials(code)
     await message.answer(
-        f"Интенсив: {PROTOCOL_NAMES[code]}\n\n"
+        f"Интенсив: {protocol['name']}\n\n"
         f"Цена: {_admin_price(protocol['price_rub'])}\n"
         f"Материалов: {len(materials)}",
         reply_markup=protocol_admin_keyboard(code),
@@ -308,16 +313,16 @@ async def _render_message_template_preview(
             else "не установлена"
         )
         values = {
-            "product_name": PROTOCOL_NAMES["back"],
+            "product_name": await get_protocol_name("back"),
             "amount": amount,
             "legal_block": legal_notice_html(),
         }
     elif template_key == "purchase_reminder":
-        values = {"product_name": PROTOCOL_NAMES["back"]}
+        values = {"product_name": await get_protocol_name("back")}
     elif template_key == "payment_success":
         values = {
             "product_name": (
-                f"материалы интенсива «{PROTOCOL_NAMES['back']}»"
+                f"материалы интенсива «{await get_protocol_name('back')}»"
             )
         }
     elif template_key == "group_access_success" and bot is not None:
@@ -333,6 +338,7 @@ async def _render_message_template_preview(
         template_key,
         content_html,
         values,
+        protocol_names=await get_protocol_names(),
     )
 
 
@@ -741,7 +747,16 @@ async def receive_message_template_text(
         return
     try:
         content_html = message_to_html(message)
-        validate_editable_template(template_key, content_html)
+        protocol_names = await get_protocol_names()
+        content_html = canonicalize_protocol_name_references(
+            content_html,
+            protocol_names,
+        )
+        validate_editable_template(
+            template_key,
+            content_html,
+            protocol_names=protocol_names,
+        )
         preview = await _render_message_template_preview(
             template_key,
             content_html,
@@ -1036,6 +1051,8 @@ async def cancel_admin_operation(
         active_states = {
             AdminProtocolState.waiting_for_materials.state,
             AdminProtocolState.waiting_for_price.state,
+            AdminProtocolState.waiting_for_name.state,
+            AdminProtocolState.confirming_name.state,
             AdminUploadState.waiting_for_file.state,
             AdminMessageTemplateState.waiting_for_text.state,
             AdminMessageTemplateState.reviewing_text.state,
@@ -1054,6 +1071,8 @@ async def cancel_admin_operation(
         current_state in {
             AdminProtocolState.waiting_for_materials.state,
             AdminProtocolState.waiting_for_price.state,
+            AdminProtocolState.waiting_for_name.state,
+            AdminProtocolState.confirming_name.state,
         }
         and code in PROTOCOL_CODES
     ):
@@ -1122,6 +1141,192 @@ async def admin_protocol(
     await _show_protocol(callback.message, code)
 
 
+@router.callback_query(F.data.startswith("admin_protocol_name:"))
+async def start_protocol_name(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    code = _parse_protocol_code(
+        callback.data,
+        "admin_protocol_name:",
+    )
+    if code is None:
+        await callback.answer("Неизвестный протокол.", show_alert=True)
+        return
+    protocol = await get_protocol(code)
+    if protocol is None:
+        await callback.answer("Неизвестный протокол.", show_alert=True)
+        return
+
+    session_id = uuid4().hex[:12]
+    async with upload_locks[callback.from_user.id]:
+        if await _reject_active_message_template_session(callback, state):
+            return
+        if await state.get_state() is not None:
+            await callback.answer(
+                "Сначала заверши текущую операцию через /cancel.",
+                show_alert=True,
+            )
+            return
+        await state.set_state(AdminProtocolState.waiting_for_name)
+        await state.update_data(
+            protocol_code=code,
+            name_session_id=session_id,
+        )
+
+    await callback.answer()
+    await callback.message.answer(
+        f"Текущее название: {protocol['name']}\n\n"
+        "Отправь новое название одним сообщением (от 1 до 50 символов). "
+        "Переносы строк и управляющие символы не допускаются. "
+        "Для отмены используй /cancel."
+    )
+
+
+@router.message(
+    AdminProtocolState.waiting_for_name,
+    _is_not_service_command,
+)
+async def receive_protocol_name(
+    message: types.Message,
+    state: FSMContext,
+):
+    if not is_admin_private(message):
+        await state.clear()
+        return
+    async with upload_locks[message.from_user.id]:
+        if (
+            await state.get_state()
+            != AdminProtocolState.waiting_for_name.state
+        ):
+            return
+        data = await state.get_data()
+        code = data.get("protocol_code")
+        session_id = data.get("name_session_id")
+    if code not in PROTOCOL_CODES or not session_id:
+        async with upload_locks[message.from_user.id]:
+            await state.clear()
+        await message.answer("Не удалось открыть изменение названия.")
+        return
+
+    try:
+        name = validate_protocol_name(message.text or "")
+    except ValueError as error:
+        await message.answer(str(error))
+        return
+
+    names = await get_protocol_names()
+    if any(
+        existing_code != code
+        and existing_name.casefold() == name.casefold()
+        for existing_code, existing_name in names.items()
+    ):
+        await message.answer("У товаров должны быть разные названия.")
+        return
+
+    async with upload_locks[message.from_user.id]:
+        current_data = await state.get_data()
+        if (
+            await state.get_state()
+            != AdminProtocolState.waiting_for_name.state
+            or current_data.get("protocol_code") != code
+            or current_data.get("name_session_id") != session_id
+        ):
+            return
+        await state.set_state(AdminProtocolState.confirming_name)
+        await state.update_data(candidate_protocol_name=name)
+
+    await message.answer(
+        f"Новое название:\n{name}\n\nСохранить?",
+        reply_markup=protocol_name_confirmation_keyboard(code, session_id),
+    )
+
+
+@router.callback_query(F.data.startswith("admin_protocol_name_save:"))
+async def save_protocol_name(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    _, code, session_id = parts
+    if code not in PROTOCOL_CODES:
+        await callback.answer("Неизвестный протокол.", show_alert=True)
+        return
+
+    async with upload_locks[callback.from_user.id]:
+        data = await state.get_data()
+        if (
+            await state.get_state()
+            != AdminProtocolState.confirming_name.state
+            or data.get("protocol_code") != code
+            or data.get("name_session_id") != session_id
+        ):
+            await callback.answer("Эта кнопка устарела.", show_alert=True)
+            return
+        name = data.get("candidate_protocol_name")
+        try:
+            await set_protocol_name(code, name)
+        except ValueError as error:
+            await callback.answer(str(error), show_alert=True)
+            return
+        except Exception:
+            logging.exception(
+                "Could not save protocol name for admin %s / %s",
+                callback.from_user.id,
+                code,
+            )
+            await callback.answer(
+                "Не удалось сохранить название. Предыдущее название не изменено.",
+                show_alert=True,
+            )
+            return
+        await state.clear()
+
+    await callback.answer("Название сохранено.")
+    await _show_protocol(callback.message, code)
+
+
+@router.callback_query(F.data.startswith("admin_protocol_name_cancel:"))
+async def cancel_protocol_name(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+):
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    _, code, session_id = parts
+    if code not in PROTOCOL_CODES:
+        await callback.answer("Неизвестный протокол.", show_alert=True)
+        return
+
+    async with upload_locks[callback.from_user.id]:
+        data = await state.get_data()
+        if (
+            await state.get_state()
+            != AdminProtocolState.confirming_name.state
+            or data.get("protocol_code") != code
+            or data.get("name_session_id") != session_id
+        ):
+            await callback.answer("Эта кнопка устарела.", show_alert=True)
+            return
+        await state.clear()
+    await callback.answer("Изменение отменено.")
+    await _show_protocol(callback.message, code)
+
+
 @router.callback_query(F.data.startswith("admin_protocol_upload:"))
 async def start_protocol_upload(
     callback: types.CallbackQuery,
@@ -1151,8 +1356,9 @@ async def start_protocol_upload(
             media_group_last_seen={},
         )
     await callback.answer()
+    protocol_name = await get_protocol_name(code)
     await callback.message.answer(
-        f"Отправь материалы протокола «{PROTOCOL_NAMES[code]}».\n"
+        f"Отправь материалы протокола «{protocol_name}».\n"
         "Можно загрузить несколько файлов или сообщений.\n"
         "После загрузки нажми «Сохранить материалы».",
         reply_markup=protocol_upload_keyboard(code, upload_id),
@@ -1283,8 +1489,9 @@ async def _save_upload_after_album_settles(
 
     with suppress(TelegramBadRequest):
         await callback.message.edit_reply_markup(reply_markup=None)
+    protocol_name = await get_protocol_name(code)
     await callback.message.answer(
-        f"✅ Материалы протокола «{PROTOCOL_NAMES[code]}» сохранены.\n"
+        f"✅ Материалы протокола «{protocol_name}» сохранены.\n"
         f"Количество материалов: {len(materials)}"
     )
     await _show_protocol(callback.message, code)
@@ -1410,7 +1617,7 @@ async def start_protocol_price(
         )
     await callback.answer()
     await callback.message.answer(
-        f"Введите стоимость интенсива «{PROTOCOL_NAMES[code]}» в рублях.\n"
+        f"Введите стоимость интенсива «{protocol['name']}» в рублях.\n"
         f"Текущая цена: {_admin_price(protocol['price_rub'])}",
         reply_markup=protocol_price_cancel_keyboard(price_id),
     )
@@ -1470,8 +1677,9 @@ async def save_protocol_price(
 
         await state.clear()
 
+    protocol = await get_protocol(code)
     await message.answer(
-        f"✅ Цена протокола «{PROTOCOL_NAMES[code]}» обновлена: "
+        f"✅ Цена протокола «{protocol['name']}» обновлена: "
         f"{format_protocol_price(price)}"
     )
     await _show_protocol(message, code)
@@ -1565,15 +1773,15 @@ async def preview_protocol(
         materials = await get_protocol_materials(code)
 
     if not materials:
+        protocol_name = await get_protocol_name(code)
         await callback.message.answer(
-            f"В протоколе «{PROTOCOL_NAMES[code]}» пока нет материалов.",
+            f"В протоколе «{protocol_name}» пока нет материалов.",
             reply_markup=protocol_admin_keyboard(code),
         )
         return
 
-    await callback.message.answer(
-        f"👁 Предпросмотр: {PROTOCOL_NAMES[code]}"
-    )
+    protocol_name = await get_protocol_name(code)
+    await callback.message.answer(f"👁 Предпросмотр: {protocol_name}")
     failed_count = 0
     for index, material in enumerate(materials, start=1):
         try:

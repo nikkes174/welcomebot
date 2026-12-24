@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import unicodedata
 from typing import Any, Optional
 
 from config import PROTOCOL_DB_PATH
@@ -16,6 +17,7 @@ PROTOCOL_NAMES = {
 }
 INDIVIDUAL_PROTOCOL_CODES = ("back", "shoulders", "arms")
 PROTOCOL_CODES = (*INDIVIDUAL_PROTOCOL_CODES, "all")
+PROTOCOL_NAME_MAX_LENGTH = 50
 MAX_SQLITE_INTEGER = 9_223_372_036_854_775_807
 
 
@@ -62,8 +64,25 @@ def _with_connection(operation):
 
 
 def _validate_code(code: str) -> None:
-    if code not in PROTOCOL_NAMES:
+    if code not in PROTOCOL_CODES:
         raise ValueError("Unknown protocol")
+
+
+def validate_protocol_name(name: str) -> str:
+    if not isinstance(name, str):
+        raise ValueError("Название должно содержать от 1 до 50 символов.")
+    if any(
+        unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        for character in name
+    ):
+        raise ValueError(
+            "Название не должно содержать переносы строк "
+            "или управляющие символы."
+        )
+    normalized = unicodedata.normalize("NFC", name.strip())
+    if not 1 <= len(normalized) <= PROTOCOL_NAME_MAX_LENGTH:
+        raise ValueError("Название должно содержать от 1 до 50 символов.")
+    return normalized
 
 
 def _row_to_protocol(row: sqlite3.Row) -> dict[str, Any]:
@@ -111,6 +130,58 @@ async def get_protocol(code: str) -> Optional[dict[str, Any]]:
         return _row_to_protocol(row) if row else None
 
     return await asyncio.to_thread(_with_connection, operation)
+
+
+async def get_protocol_name(code: str) -> Optional[str]:
+    protocol = await get_protocol(code)
+    return protocol["name"] if protocol is not None else None
+
+
+async def get_protocol_names() -> dict[str, str]:
+    def operation(connection):
+        rows = connection.execute(
+            "SELECT code, name FROM protocols"
+        ).fetchall()
+        return {row["code"]: row["name"] for row in rows}
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def set_protocol_name(code: str, name: str) -> None:
+    _validate_code(code)
+    normalized_name = validate_protocol_name(name)
+
+    def operation(connection):
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = connection.execute(
+                "SELECT code, name FROM protocols"
+            ).fetchall()
+            if not any(row["code"] == code for row in existing):
+                raise ValueError("Unknown protocol")
+            if any(
+                row["code"] != code
+                and row["name"].casefold() == normalized_name.casefold()
+                for row in existing
+            ):
+                raise ValueError("У товаров должны быть разные названия.")
+
+            cursor = connection.execute(
+                """
+                UPDATE protocols
+                SET name = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE code = ?
+                """,
+                (normalized_name, code),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Unknown protocol")
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+    await asyncio.to_thread(_with_connection, operation)
 
 
 async def list_protocols() -> list[dict[str, Any]]:
