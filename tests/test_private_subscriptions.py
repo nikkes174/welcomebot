@@ -766,6 +766,58 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         with open(journal_path, encoding="utf-8") as journal:
             self.assertEqual(journal.read(), "")
 
+    async def test_unresolved_payment_journal_entries_are_kept_for_review(self):
+        service = PrivateSubscriptionService()
+        bot = SimpleNamespace()
+        event = {
+            "order_id": "unresolved-order",
+            "user_id": 1302,
+            "currency": "XTR",
+            "total_amount": 250,
+            "payment_charge_id": "unresolved-charge",
+        }
+        rejected = {"accepted": False, "reason": "not_found"}
+
+        with patch.object(
+            private_storage,
+            "settle_star_payment",
+            new=AsyncMock(return_value=rejected),
+        ):
+            result = await service.process_successful_payment(bot, **event)
+        self.assertFalse(result["accepted"])
+
+        journal_path = service._payment_journal_path()
+        with open(journal_path, encoding="utf-8") as journal:
+            saved_event = journal.read()
+        self.assertIn("unresolved-order", saved_event)
+        with patch.object(
+            private_storage,
+            "settle_star_payment",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            with self.assertLogs(level="ERROR"):
+                self.assertEqual(await service.replay_pending_payments(), 0)
+        with open(journal_path, encoding="utf-8") as journal:
+            self.assertEqual(journal.read(), saved_event)
+
+        self.assertEqual(await service.replay_pending_payments(), 0)
+        with open(journal_path, encoding="utf-8") as journal:
+            self.assertEqual(journal.read(), saved_event)
+
+        with patch.object(
+            private_storage,
+            "settle_star_payment",
+            new=AsyncMock(
+                return_value={
+                    "accepted": True,
+                    "duplicate": True,
+                }
+            ),
+        ):
+            self.assertEqual(await service.replay_pending_payments(), 1)
+        with open(journal_path, encoding="utf-8") as journal:
+            self.assertEqual(journal.read(), "")
+
     async def test_paid_user_gets_invite_action_in_main_menu(self):
         user_id = await self._ready_user(1401, "en")
         tariff = await private_storage.create_tariff("Month", "Month", 250, 30)
@@ -822,6 +874,21 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             russian_message.answer.await_args.args[0],
             "По вопросам оплаты обратись в поддержку: @custom_support",
+        )
+
+        unconfigured_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=1502),
+            answer=AsyncMock(),
+        )
+        with patch.object(private_user, "PAYMENT_SUPPORT_CONTACT", ""):
+            await private_user.payment_support(unconfigured_message)
+        self.assertEqual(
+            unconfigured_message.answer.await_args.args[0],
+            "По вопросам оплаты обратись к администратору бота.",
+        )
+        self.assertNotIn(
+            "pavlovfits",
+            unconfigured_message.answer.await_args.args[0],
         )
 
     async def test_admin_payment_history_paginates(self):

@@ -45,6 +45,9 @@ COPY = {
         "payment_support": (
             "По вопросам оплаты обратись в поддержку: {contact}"
         ),
+        "payment_support_unconfigured": (
+            "По вопросам оплаты обратись к администратору бота."
+        ),
         "checkout_error": "Счёт недействителен или уже неактуален.",
         "paid": "Оплата подтверждена. Доступ активирован до {date}.",
         "paid_link_error": (
@@ -79,6 +82,9 @@ COPY = {
         "invoice_description": "Pay for {days} days of access.",
         "payment_error": "Could not create an invoice. Please try again later.",
         "payment_support": "For payment assistance, contact support: {contact}",
+        "payment_support_unconfigured": (
+            "For payment assistance, contact the bot administrator."
+        ),
         "checkout_error": "This invoice is invalid or no longer available.",
         "paid": "Payment confirmed. Your access is active until {date}.",
         "paid_link_error": (
@@ -260,13 +266,17 @@ async def payment_support(message: types.Message) -> None:
             message.from_user.id,
         )
         language = "ru"
-    await message.answer(
-        _text(
-            language,
-            "payment_support",
-            contact=PAYMENT_SUPPORT_CONTACT,
-        )
+    key = (
+        "payment_support"
+        if PAYMENT_SUPPORT_CONTACT
+        else "payment_support_unconfigured"
     )
+    values = (
+        {"contact": PAYMENT_SUPPORT_CONTACT}
+        if PAYMENT_SUPPORT_CONTACT
+        else {}
+    )
+    await message.answer(_text(language, key, **values))
 
 
 @router.callback_query(F.data.startswith("tariff:buy:"))

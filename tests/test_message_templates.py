@@ -514,7 +514,7 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<s>strike</s>", converted)
         self.assertIn("<tg-spoiler>spoiler</tg-spoiler>", converted)
         self.assertIn(
-            '<a href="https://example.com/?a=1&b=2">link</a>',
+            '<a href="https://example.com/?a=1&amp;b=2">link</a>',
             converted,
         )
         self.assertIn("<blockquote>quote</blockquote>", converted)

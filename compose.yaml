@@ -7,6 +7,7 @@ services:
       ADMIN: ${ADMIN:-}
       DATA_DIR: /app/data
       PRIVATE_CHANNEL_ID: ${PRIVATE_CHANNEL_ID:?Set PRIVATE_CHANNEL_ID in the environment or .env}
+      PAYMENT_SUPPORT_CONTACT: ${PAYMENT_SUPPORT_CONTACT:?Set PAYMENT_SUPPORT_CONTACT in the environment or .env}
     volumes:
       - welcomebot_data:/app/data
 

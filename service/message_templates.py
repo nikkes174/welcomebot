@@ -57,6 +57,11 @@ _LEGACY_PROTOCOL_NAMES = {
 }
 
 
+class _SafeHtmlDecoration(HtmlDecoration):
+    def link(self, value: str, link: str) -> str:
+        return f'<a href="{escape(link, quote=True)}">{value}</a>'
+
+
 def _transform_html_text(
     content_html: str,
     transform: Callable[[str], str],
@@ -411,13 +416,13 @@ def message_to_html(message: Any) -> str:
     if not isinstance(text, str):
         raise ValueError("Отправь новое содержимое обычным текстовым сообщением.")
 
+    entities = getattr(message, "entities", None)
+    if entities:
+        return _SafeHtmlDecoration().unparse(text, entities)
+
     html_text = getattr(message, "html_text", None)
     if isinstance(html_text, str):
         return html_text
-
-    entities = getattr(message, "entities", None)
-    if entities:
-        return HtmlDecoration().unparse(text, entities)
 
     # Lightweight test doubles and pre-3.25 Message objects may not expose
     # html_text. Keep plain text safe rather than treating it as trusted HTML.

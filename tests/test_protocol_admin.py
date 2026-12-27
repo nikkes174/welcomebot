@@ -508,6 +508,51 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             ["start", "admin", "paysupport"],
         )
 
+    async def test_polling_waits_for_payment_journal_before_update_ack(self):
+        bot = SimpleNamespace(
+            get_me=AsyncMock(
+                return_value=SimpleNamespace(username="test_bot", id=999)
+            ),
+            session=SimpleNamespace(close=AsyncMock()),
+        )
+        dispatcher = SimpleNamespace(
+            include_router=unittest.mock.Mock(),
+            resolve_used_update_types=unittest.mock.Mock(
+                return_value={"message"}
+            ),
+            start_polling=AsyncMock(),
+        )
+        with (
+            patch.object(
+                application_bot,
+                "initialize_private_storage",
+                new=AsyncMock(),
+            ),
+            patch.object(application_bot, "Bot", return_value=bot),
+            patch.object(application_bot, "Dispatcher", return_value=dispatcher),
+            patch.object(application_bot, "on_startup", new=AsyncMock()),
+            patch.object(
+                application_bot.private_subscription_service,
+                "replay_pending_payments",
+                new=AsyncMock(return_value=0),
+            ),
+            patch.object(
+                application_bot.private_subscription_service,
+                "start",
+                new=AsyncMock(),
+            ),
+            patch.object(
+                application_bot.private_subscription_service,
+                "stop",
+                new=AsyncMock(),
+            ),
+        ):
+            await application_bot.main()
+
+        self.assertFalse(
+            dispatcher.start_polling.await_args.kwargs["handle_as_tasks"]
+        )
+
     async def test_channel_button_opens_channel_and_guide_button_is_separate(self):
         buttons = [
             button

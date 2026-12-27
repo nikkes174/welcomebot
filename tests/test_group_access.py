@@ -584,7 +584,9 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await service.stop()
 
-    async def test_docker_and_env_example_configure_private_channel_only(self):
+    async def test_docker_and_env_example_configure_private_channel_and_support(
+        self,
+    ):
         project_root = Path(__file__).resolve().parents[1]
         compose = (project_root / "compose.yaml").read_text(encoding="utf-8")
         env_example = (project_root / ".env.example").read_text(
@@ -592,6 +594,11 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("PRIVATE_CHANNEL_ID", compose)
         self.assertIn("PRIVATE_CHANNEL_ID=", env_example)
+        self.assertIn(
+            "PAYMENT_SUPPORT_CONTACT: ${PAYMENT_SUPPORT_CONTACT:",
+            compose,
+        )
+        self.assertIn("PAYMENT_SUPPORT_CONTACT=", env_example)
         self.assertNotIn("GROUP_BACK_ID", compose)
         self.assertNotIn("GROUP_SHOULDERS_ID", compose)
         self.assertNotIn("GROUP_ARMS_ID", compose)

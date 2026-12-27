@@ -84,7 +84,7 @@ PURCHASE_REMINDER_CHECK_INTERVAL_SECONDS = 15
 CONTACT_URL = "https://t.me/pavlovfits"
 PAYMENT_SUPPORT_CONTACT = os.getenv(
     "PAYMENT_SUPPORT_CONTACT",
-    CONTACT_URL,
+    "",
 ).strip()
 
 

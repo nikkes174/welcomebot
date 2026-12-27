@@ -47,7 +47,8 @@ class PrivateSubscriptionService:
         path = cls._payment_journal_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         events = cls._read_payment_events()
-        cls._write_payment_events(events + [event])
+        if event not in events:
+            cls._write_payment_events(events + [event])
 
     @classmethod
     def _read_payment_events(cls) -> list[dict]:
@@ -97,43 +98,63 @@ class PrivateSubscriptionService:
                 total_amount=total_amount,
                 payment_charge_id=payment_charge_id,
             )
-            events = await asyncio.to_thread(self._read_payment_events)
-            if event in events:
-                await asyncio.to_thread(
-                    self._write_payment_events,
-                    [
-                        stored_event
-                        for stored_event in events
-                        if stored_event != event
-                    ],
+            if result.get("accepted") is True:
+                events = await asyncio.to_thread(self._read_payment_events)
+                if event in events:
+                    await asyncio.to_thread(
+                        self._write_payment_events,
+                        [
+                            stored_event
+                            for stored_event in events
+                            if stored_event != event
+                        ],
+                    )
+            else:
+                logging.warning(
+                    "Successful payment event retained for reconciliation "
+                    "(order %s, reason %s, journal %s)",
+                    order_id,
+                    result.get("reason", "unconfirmed"),
+                    self._payment_journal_path(),
                 )
             return result
 
     async def replay_pending_payments(self) -> int:
-        """Retry journaled payment events; settlement is idempotent in SQLite."""
+        """Retry events; rejected or failed records remain for manual review."""
         async with self._payment_lock:
             events = await asyncio.to_thread(self._read_payment_events)
             completed = 0
-            for index, event in enumerate(events):
+            unresolved = []
+            for event in events:
                 try:
                     async with self._user_locks[event["user_id"]]:
-                        await private_storage.settle_star_payment(
+                        result = await private_storage.settle_star_payment(
                             event["order_id"],
                             user_id=event["user_id"],
                             currency=event["currency"],
                             total_amount=event["total_amount"],
                             payment_charge_id=event["payment_charge_id"],
                         )
-                    await asyncio.to_thread(
-                        self._write_payment_events,
-                        events[index + 1 :],
-                    )
-                    completed += 1
                 except Exception:
                     logging.exception(
-                        "Could not replay a journaled Telegram Stars payment"
+                        "Could not replay a journaled Telegram Stars payment; "
+                        "event retained for reconciliation in %s",
+                        self._payment_journal_path(),
                     )
-                    break
+                    unresolved.append(event)
+                    continue
+                if result.get("accepted") is True:
+                    completed += 1
+                else:
+                    unresolved.append(event)
+                    logging.warning(
+                        "Journaled payment remains unresolved "
+                        "(order %s, reason %s, journal %s)",
+                        event.get("order_id", "unknown"),
+                        result.get("reason", "unconfirmed"),
+                        self._payment_journal_path(),
+                    )
+            await asyncio.to_thread(self._write_payment_events, unresolved)
             return completed
 
     async def check_channel_access(self, bot: Bot) -> None:

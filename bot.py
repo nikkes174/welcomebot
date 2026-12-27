@@ -72,6 +72,9 @@ async def main() -> None:
         await dispatcher.start_polling(
             bot,
             allowed_updates=sorted(allowed_updates),
+            # With task-per-update polling, getUpdates may acknowledge the
+            # payment before the handler has fsynced its recovery journal.
+            handle_as_tasks=False,
         )
     finally:
         await private_subscription_service.stop()
