@@ -1,7 +1,9 @@
 """Paid access and expiry processing for the private Telegram channel."""
 
 import asyncio
+import json
 import logging
+import os
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -9,12 +11,17 @@ from aiogram import Bot
 
 from config import (
     PRIVATE_CHANNEL_ID,
+    PROTOCOL_DB_PATH,
     SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS,
 )
 from service import private_storage
 
 
-class PrivateChannelNotConfigured(RuntimeError):
+class PrivateChannelUnavailable(RuntimeError):
+    """The bot cannot safely issue or revoke channel access right now."""
+
+
+class PrivateChannelNotConfigured(PrivateChannelUnavailable):
     pass
 
 
@@ -24,8 +31,141 @@ class PrivateSubscriptionService:
         self._user_locks: defaultdict[int, asyncio.Lock] = defaultdict(
             asyncio.Lock
         )
+        self._payment_lock = asyncio.Lock()
         self._worker: asyncio.Task | None = None
         self._stop = asyncio.Event()
+
+    @staticmethod
+    def _payment_journal_path() -> str:
+        database_path = os.path.abspath(
+            os.getenv("PROTOCOL_DB_PATH", PROTOCOL_DB_PATH)
+        )
+        return f"{database_path}.successful-payments.jsonl"
+
+    @classmethod
+    def _append_payment_event(cls, event: dict) -> None:
+        path = cls._payment_journal_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        events = cls._read_payment_events()
+        cls._write_payment_events(events + [event])
+
+    @classmethod
+    def _read_payment_events(cls) -> list[dict]:
+        path = cls._payment_journal_path()
+        try:
+            with open(path, "r", encoding="utf-8") as journal:
+                return [json.loads(line) for line in journal if line.strip()]
+        except FileNotFoundError:
+            return []
+
+    @classmethod
+    def _write_payment_events(cls, events: list[dict]) -> None:
+        path = cls._payment_journal_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary_path = f"{path}.tmp"
+        with open(temporary_path, "w", encoding="utf-8", newline="\n") as journal:
+            for event in events:
+                journal.write(json.dumps(event, separators=(",", ":")) + "\n")
+            journal.flush()
+            os.fsync(journal.fileno())
+        os.replace(temporary_path, path)
+
+    async def process_successful_payment(
+        self,
+        bot: Bot,
+        order_id: str,
+        *,
+        user_id: int,
+        currency: str,
+        total_amount: int,
+        payment_charge_id: str,
+    ) -> dict:
+        event = {
+            "order_id": order_id,
+            "user_id": user_id,
+            "currency": currency,
+            "total_amount": total_amount,
+            "payment_charge_id": payment_charge_id,
+        }
+        async with self._payment_lock:
+            await asyncio.to_thread(self._append_payment_event, event)
+            result = await self.settle_payment(
+                bot,
+                order_id,
+                user_id=user_id,
+                currency=currency,
+                total_amount=total_amount,
+                payment_charge_id=payment_charge_id,
+            )
+            events = await asyncio.to_thread(self._read_payment_events)
+            if event in events:
+                await asyncio.to_thread(
+                    self._write_payment_events,
+                    [
+                        stored_event
+                        for stored_event in events
+                        if stored_event != event
+                    ],
+                )
+            return result
+
+    async def replay_pending_payments(self) -> int:
+        """Retry journaled payment events; settlement is idempotent in SQLite."""
+        async with self._payment_lock:
+            events = await asyncio.to_thread(self._read_payment_events)
+            completed = 0
+            for index, event in enumerate(events):
+                try:
+                    async with self._user_locks[event["user_id"]]:
+                        await private_storage.settle_star_payment(
+                            event["order_id"],
+                            user_id=event["user_id"],
+                            currency=event["currency"],
+                            total_amount=event["total_amount"],
+                            payment_charge_id=event["payment_charge_id"],
+                        )
+                    await asyncio.to_thread(
+                        self._write_payment_events,
+                        events[index + 1 :],
+                    )
+                    completed += 1
+                except Exception:
+                    logging.exception(
+                        "Could not replay a journaled Telegram Stars payment"
+                    )
+                    break
+            return completed
+
+    async def check_channel_access(self, bot: Bot) -> None:
+        if PRIVATE_CHANNEL_ID is None:
+            raise PrivateChannelNotConfigured(
+                "PRIVATE_CHANNEL_ID is not configured"
+            )
+        try:
+            channel = await bot.get_chat(PRIVATE_CHANNEL_ID)
+            if channel.type != "channel":
+                raise PrivateChannelUnavailable(
+                    "Configured Telegram chat is not a channel"
+                )
+            me = await bot.get_me()
+            member = await bot.get_chat_member(PRIVATE_CHANNEL_ID, me.id)
+        except PrivateChannelUnavailable:
+            raise
+        except Exception as error:
+            raise PrivateChannelUnavailable(
+                "The private channel is unavailable to the bot"
+            ) from error
+
+        if member.status == "creator":
+            return
+        if member.status != "administrator":
+            raise PrivateChannelUnavailable(
+                "The bot is not an administrator of the private channel"
+            )
+        if not member.can_invite_users or not member.can_restrict_members:
+            raise PrivateChannelUnavailable(
+                "The bot lacks channel invite or member restriction rights"
+            )
 
     async def settle_payment(
         self,
@@ -163,6 +303,10 @@ class PrivateSubscriptionService:
 
     async def _run_expiry_worker(self, bot: Bot) -> None:
         while not self._stop.is_set():
+            try:
+                await self.replay_pending_payments()
+            except Exception:
+                logging.exception("Payment recovery cycle failed")
             try:
                 await self.expire_due_subscriptions(bot)
             except Exception:

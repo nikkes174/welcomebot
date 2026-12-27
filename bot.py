@@ -5,12 +5,15 @@ from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
 
-from config import BOT_TOKEN, PRIVATE_CHANNEL_ID
+from config import BOT_TOKEN
 from handlers.join_request import router as join_router
 from handlers.private_admin import router as private_admin_router
 from handlers.private_user import router as private_user_router
 from service.private_storage import initialize_private_storage
-from service.private_subscriptions import private_subscription_service
+from service.private_subscriptions import (
+    PrivateChannelUnavailable,
+    private_subscription_service,
+)
 
 
 logging.basicConfig(
@@ -23,17 +26,25 @@ async def on_startup(bot: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Выбрать язык / Start"),
         BotCommand(command="admin", description="Панель администратора"),
+        BotCommand(
+            command="paysupport",
+            description="Поддержка оплаты / Payment support",
+        ),
     ]
     await bot.set_my_commands(
         commands,
         scope=BotCommandScopeDefault(),
     )
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
-    if PRIVATE_CHANNEL_ID is None:
+    try:
+        await private_subscription_service.check_channel_access(bot)
+    except PrivateChannelUnavailable:
         logging.error(
-            "PRIVATE_CHANNEL_ID is not configured. Payments can be received, "
-            "but channel access cannot be granted or expired."
+            "Private channel access is unavailable; Stars invoices will be "
+            "blocked until channel configuration and bot rights are fixed."
         )
+    else:
+        logging.info("Private channel availability and bot rights verified.")
 
 
 async def main() -> None:
@@ -47,6 +58,12 @@ async def main() -> None:
     me = await bot.get_me()
     logging.info("Bot started: @%s (%s)", me.username, me.id)
     await on_startup(bot)
+    try:
+        recovered = await private_subscription_service.replay_pending_payments()
+        if recovered:
+            logging.info("Recovered %s pending payment event(s).", recovered)
+    except Exception:
+        logging.exception("Could not replay pending payment events at startup")
     await private_subscription_service.start(bot)
 
     try:

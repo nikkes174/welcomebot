@@ -528,6 +528,13 @@ class MessageTemplateStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("\n", converted)
         validate_template("guide_upsell", converted)
 
+    def test_message_to_html_fallback_escapes_plain_text_without_html_text(self):
+        message = SimpleNamespace(text='A & B < "quoted"', entities=[])
+
+        converted = message_to_html(message)
+
+        self.assertEqual(converted, 'A &amp; B &lt; "quoted"')
+
 
 class MessageTemplateAdminTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

@@ -12,10 +12,15 @@ from handlers import private_user
 from keyboards_private import (
     age_confirmation_keyboard,
     language_keyboard,
+    private_admin_list_keyboard,
     tariff_keyboard,
 )
 from service import private_storage
-from service.private_subscriptions import PrivateSubscriptionService
+from service.private_subscriptions import (
+    PrivateChannelNotConfigured,
+    PrivateChannelUnavailable,
+    PrivateSubscriptionService,
+)
 
 
 class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
@@ -133,6 +138,11 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Week", plans[0][0].text)
         self.assertIn("Month", plans[1][0].text)
         self.assertEqual(plans[1][0].callback_data, "tariff:buy:8")
+        with_link = tariff_keyboard([], "en", has_active_subscription=True)
+        self.assertEqual(
+            with_link.inline_keyboard[0][0].callback_data,
+            "subscription:get_link",
+        )
 
     async def test_admin_authorization_is_required_for_private_panel(self):
         state = SimpleNamespace(clear=AsyncMock())
@@ -296,7 +306,14 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             42,
             3,
         )
-        bot = SimpleNamespace(send_invoice=AsyncMock())
+        bot = SimpleNamespace(
+            send_invoice=AsyncMock(),
+            get_chat=AsyncMock(return_value=SimpleNamespace(type="channel")),
+            get_me=AsyncMock(return_value=SimpleNamespace(id=999)),
+            get_chat_member=AsyncMock(
+                return_value=SimpleNamespace(status="creator")
+            ),
+        )
         callback = SimpleNamespace(
             from_user=SimpleNamespace(id=user_id),
             message=SimpleNamespace(answer=AsyncMock()),
@@ -304,7 +321,11 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             bot=bot,
             answer=AsyncMock(),
         )
-        await private_user.buy_tariff(callback)
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001122334455,
+        ):
+            await private_user.buy_tariff(callback)
 
         invoice = bot.send_invoice.await_args.kwargs
         self.assertEqual(invoice["currency"], "XTR")
@@ -619,6 +640,228 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             bot.create_chat_invite_link.await_args.kwargs["creates_join_request"]
         )
         bot.unban_chat_member.assert_awaited_once()
+
+    async def test_channel_access_health_check_requires_usable_admin_rights(self):
+        service = PrivateSubscriptionService()
+        bot = SimpleNamespace(
+            get_chat=AsyncMock(return_value=SimpleNamespace(type="channel")),
+            get_me=AsyncMock(return_value=SimpleNamespace(id=999)),
+            get_chat_member=AsyncMock(
+                return_value=SimpleNamespace(
+                    status="administrator",
+                    can_invite_users=True,
+                    can_restrict_members=True,
+                )
+            ),
+        )
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001234567890,
+        ):
+            await service.check_channel_access(bot)
+            bot.get_chat_member.return_value.can_invite_users = False
+            with self.assertRaises(PrivateChannelUnavailable):
+                await service.check_channel_access(bot)
+            bot.get_chat_member.return_value.status = "member"
+            with self.assertRaises(PrivateChannelUnavailable):
+                await service.check_channel_access(bot)
+
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            None,
+        ):
+            with self.assertRaises(PrivateChannelNotConfigured):
+                await service.check_channel_access(bot)
+
+    async def test_unavailable_channel_blocks_invoice_before_order_creation(self):
+        user_id = await self._ready_user(1201)
+        tariff = await private_storage.create_tariff("Месяц", "Month", 250, 30)
+        bot = SimpleNamespace(
+            send_invoice=AsyncMock(),
+            get_chat=AsyncMock(return_value=SimpleNamespace(type="channel")),
+            get_me=AsyncMock(return_value=SimpleNamespace(id=999)),
+            get_chat_member=AsyncMock(
+                return_value=SimpleNamespace(
+                    status="administrator",
+                    can_invite_users=False,
+                    can_restrict_members=True,
+                )
+            ),
+        )
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            message=SimpleNamespace(answer=AsyncMock()),
+            data=f"tariff:buy:{tariff['tariff_id']}",
+            bot=bot,
+            answer=AsyncMock(),
+        )
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001234567890,
+        ):
+            await private_user.buy_tariff(callback)
+
+        bot.send_invoice.assert_not_awaited()
+        self.assertEqual(await private_storage.list_payment_history(), [])
+        self.assertIn("Не удалось создать счёт", callback.message.answer.await_args.args[0])
+
+    async def test_successful_payment_journal_recovers_sqlite_failure_after_restart(
+        self,
+    ):
+        user_id = await self._ready_user(1301)
+        tariff = await private_storage.create_tariff("Месяц", "Month", 250, 30)
+        order = await self._order(user_id, tariff)
+        event = {
+            "order_id": order["order_id"],
+            "user_id": user_id,
+            "currency": "XTR",
+            "total_amount": 250,
+            "payment_charge_id": "journal-charge",
+        }
+        service = PrivateSubscriptionService()
+        bot = SimpleNamespace(
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+journal")
+            ),
+        )
+
+        with patch.object(
+            private_storage,
+            "settle_star_payment",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            with patch(
+                "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+                -1001234567890,
+            ):
+                with self.assertRaises(sqlite3.OperationalError):
+                    await service.process_successful_payment(bot, **event)
+
+        journal_path = service._payment_journal_path()
+        with open(journal_path, encoding="utf-8") as journal:
+            self.assertIn(order["order_id"], journal.read())
+        self.assertIsNone(await private_storage.get_subscription(user_id))
+
+        restarted_service = PrivateSubscriptionService()
+        self.assertEqual(await restarted_service.replay_pending_payments(), 1)
+        subscription = await private_storage.get_subscription(user_id)
+        self.assertEqual(subscription["status"], "active")
+        first_expiry = subscription["expires_at"]
+        self.assertEqual(await restarted_service.replay_pending_payments(), 0)
+
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001234567890,
+        ):
+            duplicate = await restarted_service.process_successful_payment(
+                bot,
+                **event,
+            )
+        self.assertTrue(duplicate["duplicate"])
+        self.assertEqual(
+            (await private_storage.get_subscription(user_id))["expires_at"],
+            first_expiry,
+        )
+        with open(journal_path, encoding="utf-8") as journal:
+            self.assertEqual(journal.read(), "")
+
+    async def test_paid_user_gets_invite_action_in_main_menu(self):
+        user_id = await self._ready_user(1401, "en")
+        tariff = await private_storage.create_tariff("Month", "Month", 250, 30)
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=250,
+            payment_charge_id="menu-link-charge",
+        )
+        message = SimpleNamespace(answer=AsyncMock())
+
+        await private_user._show_format(message, "en", user_id)
+
+        keyboard = message.answer.await_args.kwargs["reply_markup"]
+        self.assertIn(
+            "subscription:get_link",
+            [
+                button.callback_data
+                for row in keyboard.inline_keyboard
+                for button in row
+            ],
+        )
+
+    async def test_payment_support_is_localized_and_uses_configured_contact(self):
+        await self._ready_user(1501, "en")
+        english_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=1501),
+            answer=AsyncMock(),
+        )
+        with patch.object(
+            private_user,
+            "PAYMENT_SUPPORT_CONTACT",
+            "@custom_support",
+        ):
+            await private_user.payment_support(english_message)
+        self.assertEqual(
+            english_message.answer.await_args.args[0],
+            "For payment assistance, contact support: @custom_support",
+        )
+
+        await self._ready_user(1502, "ru")
+        russian_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=1502),
+            answer=AsyncMock(),
+        )
+        with patch.object(
+            private_user,
+            "PAYMENT_SUPPORT_CONTACT",
+            "@custom_support",
+        ):
+            await private_user.payment_support(russian_message)
+        self.assertEqual(
+            russian_message.answer.await_args.args[0],
+            "По вопросам оплаты обратись в поддержку: @custom_support",
+        )
+
+    async def test_admin_payment_history_paginates(self):
+        tariff = await private_storage.create_tariff("Тариф", "Plan", 1, 1)
+        for index in range(21):
+            user_id = 1600 + index
+            await self._ready_user(user_id)
+            order = await self._order(user_id, tariff)
+            await private_storage.settle_star_payment(
+                order["order_id"],
+                user_id=user_id,
+                currency="XTR",
+                total_amount=1,
+                payment_charge_id=f"page-charge-{index}",
+            )
+
+        first_page = await private_storage.list_payment_history(11, 0)
+        second_page = await private_storage.list_payment_history(11, 10)
+        self.assertEqual(len(first_page), 11)
+        self.assertEqual(len(second_page), 11)
+        self.assertFalse(
+            {row["order_id"] for row in first_page[:10]}
+            & {row["order_id"] for row in second_page[:10]}
+        )
+        first_subscriptions = await private_storage.list_subscriptions(11, 0)
+        second_subscriptions = await private_storage.list_subscriptions(11, 10)
+        self.assertEqual(len(first_subscriptions), 11)
+        self.assertEqual(len(second_subscriptions), 11)
+        self.assertFalse(
+            {row["user_id"] for row in first_subscriptions[:10]}
+            & {row["user_id"] for row in second_subscriptions[:10]}
+        )
+        self.assertEqual(
+            private_admin_list_keyboard(
+                "payments",
+                1,
+                True,
+            ).inline_keyboard[0][0].callback_data,
+            "private_admin:payments:0",
+        )
 
 
 if __name__ == "__main__":

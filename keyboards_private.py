@@ -45,6 +45,8 @@ def age_confirmation_keyboard(language: str) -> InlineKeyboardMarkup:
 def tariff_keyboard(
     tariffs: list[dict],
     language: str,
+    *,
+    has_active_subscription: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for tariff in tariffs:
@@ -61,6 +63,17 @@ def tariff_keyboard(
                 text=button_text,
                 callback_data=f"tariff:buy:{tariff['tariff_id']}",
                 style="success",
+            )
+        )
+    if has_active_subscription:
+        builder.add(
+            InlineKeyboardButton(
+                text=(
+                    "Получить ссылку на канал"
+                    if language == "ru"
+                    else "Get channel invite link"
+                ),
+                callback_data="subscription:get_link",
             )
         )
     builder.adjust(1)
@@ -109,6 +122,38 @@ def private_admin_keyboard() -> InlineKeyboardMarkup:
     ):
         builder.add(InlineKeyboardButton(text=label, callback_data=callback))
     builder.adjust(1)
+    return builder.as_markup()
+
+
+def private_admin_list_keyboard(
+    section: str,
+    page: int,
+    has_next: bool,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    navigation = []
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(
+                text="◀️ Назад",
+                callback_data=f"private_admin:{section}:{page - 1}",
+            )
+        )
+    if has_next:
+        navigation.append(
+            InlineKeyboardButton(
+                text="Дальше ▶️",
+                callback_data=f"private_admin:{section}:{page + 1}",
+            )
+        )
+    if navigation:
+        builder.row(*navigation)
+    builder.add(
+        InlineKeyboardButton(
+            text="◀️ В админку",
+            callback_data="private_admin:home",
+        )
+    )
     return builder.as_markup()
 
 

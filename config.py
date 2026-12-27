@@ -82,6 +82,10 @@ PURCHASE_REMINDER_COOLDOWN_HOURS = 24
 PURCHASE_REMINDER_CHECK_INTERVAL_SECONDS = 15
 
 CONTACT_URL = "https://t.me/pavlovfits"
+PAYMENT_SUPPORT_CONTACT = os.getenv(
+    "PAYMENT_SUPPORT_CONTACT",
+    CONTACT_URL,
+).strip()
 
 
 def _optional_group_id(variable_name: str) -> Optional[int]:

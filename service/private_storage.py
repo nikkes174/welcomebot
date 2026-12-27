@@ -819,34 +819,42 @@ async def mark_subscription_expired(
     return await asyncio.to_thread(_with_connection, operation)
 
 
-async def list_subscriptions(limit: int = 50) -> list[dict[str, Any]]:
+async def list_subscriptions(
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
     def operation(connection: sqlite3.Connection):
         rows = connection.execute(
             """
             SELECT s.*, u.username, u.display_name
             FROM private_subscriptions s
             LEFT JOIN private_users u ON u.user_id = s.user_id
-            ORDER BY s.expires_at DESC
+            ORDER BY s.expires_at DESC, s.user_id DESC
             LIMIT ?
+            OFFSET ?
             """,
-            (max(1, min(limit, 200)),),
+            (max(1, min(limit, 200)), max(0, offset)),
         ).fetchall()
         return [dict(row) for row in rows]
 
     return await asyncio.to_thread(_with_connection, operation)
 
 
-async def list_payment_history(limit: int = 50) -> list[dict[str, Any]]:
+async def list_payment_history(
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
     def operation(connection: sqlite3.Connection):
         rows = connection.execute(
             """
             SELECT o.*, u.username, u.display_name
             FROM private_orders o
             LEFT JOIN private_users u ON u.user_id = o.user_id
-            ORDER BY o.created_at DESC
+            ORDER BY o.created_at DESC, o.order_id DESC
             LIMIT ?
+            OFFSET ?
             """,
-            (max(1, min(limit, 200)),),
+            (max(1, min(limit, 200)), max(0, offset)),
         ).fetchall()
         return [dict(row) for row in rows]
 

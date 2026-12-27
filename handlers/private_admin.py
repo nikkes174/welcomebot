@@ -10,6 +10,7 @@ from config import ADMINS
 from keyboards_private import (
     confirm_tariff_delete_keyboard,
     private_admin_keyboard,
+    private_admin_list_keyboard,
     private_photo_keyboard,
     private_tariff_editor_keyboard,
     private_tariffs_keyboard,
@@ -36,6 +37,7 @@ PAYMENT_STATUS_NAMES = {
     "paid": "Оплачен",
     "failed": "Не прошёл",
 }
+ADMIN_LIST_PAGE_SIZE = 20
 
 
 def is_admin_private(event) -> bool:
@@ -463,16 +465,30 @@ async def _send_blocks(
         await message.answer(current)
 
 
+@router.callback_query(F.data.startswith("private_admin:subscriptions:"))
 @router.callback_query(F.data == "private_admin:subscriptions")
 async def subscriptions_list(callback: types.CallbackQuery) -> None:
     if not is_admin_private(callback):
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    rows = await private_storage.list_subscriptions(20)
+    page = _list_page(callback.data, "subscriptions")
+    rows = await private_storage.list_subscriptions(
+        ADMIN_LIST_PAGE_SIZE + 1,
+        page * ADMIN_LIST_PAGE_SIZE,
+    )
     await callback.answer()
     if not rows:
-        await callback.message.answer("Подписок пока нет.")
+        await callback.message.answer(
+            "Подписок пока нет.",
+            reply_markup=private_admin_list_keyboard(
+                "subscriptions",
+                page,
+                False,
+            ),
+        )
         return
+    has_next = len(rows) > ADMIN_LIST_PAGE_SIZE
+    rows = rows[:ADMIN_LIST_PAGE_SIZE]
     blocks = []
     for row in rows:
         blocks.append(
@@ -486,19 +502,45 @@ async def subscriptions_list(callback: types.CallbackQuery) -> None:
                 )
             )
         )
-    await _send_blocks(callback.message, "Подписки (последние 20):", blocks)
+    await _send_blocks(
+        callback.message,
+        f"Подписки (страница {page + 1}):",
+        blocks,
+    )
+    await callback.message.answer(
+        "Навигация:",
+        reply_markup=private_admin_list_keyboard(
+            "subscriptions",
+            page,
+            has_next,
+        ),
+    )
 
 
+@router.callback_query(F.data.startswith("private_admin:payments:"))
 @router.callback_query(F.data == "private_admin:payments")
 async def payment_history(callback: types.CallbackQuery) -> None:
     if not is_admin_private(callback):
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    rows = await private_storage.list_payment_history(30)
+    page = _list_page(callback.data, "payments")
+    rows = await private_storage.list_payment_history(
+        ADMIN_LIST_PAGE_SIZE + 1,
+        page * ADMIN_LIST_PAGE_SIZE,
+    )
     await callback.answer()
     if not rows:
-        await callback.message.answer("История платежей пока пуста.")
+        await callback.message.answer(
+            "История платежей пока пуста.",
+            reply_markup=private_admin_list_keyboard(
+                "payments",
+                page,
+                False,
+            ),
+        )
         return
+    has_next = len(rows) > ADMIN_LIST_PAGE_SIZE
+    rows = rows[:ADMIN_LIST_PAGE_SIZE]
     blocks = []
     for row in rows:
         paid_at = row["paid_at"] or "не оплачен"
@@ -519,6 +561,24 @@ async def payment_history(callback: types.CallbackQuery) -> None:
         )
     await _send_blocks(
         callback.message,
-        "История платежей (последние 30):",
+        f"История платежей (страница {page + 1}):",
         blocks,
     )
+    await callback.message.answer(
+        "Навигация:",
+        reply_markup=private_admin_list_keyboard(
+            "payments",
+            page,
+            has_next,
+        ),
+    )
+
+
+def _list_page(callback_data: str | None, section: str) -> int:
+    prefix = f"private_admin:{section}:"
+    if not callback_data or not callback_data.startswith(prefix):
+        return 0
+    try:
+        return max(0, int(callback_data[len(prefix) :]))
+    except ValueError:
+        return 0

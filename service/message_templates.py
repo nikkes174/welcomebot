@@ -18,6 +18,7 @@ from config import (
     PRIVACY_POLICY_URL,
     PROTOCOL_DB_PATH,
 )
+from aiogram.utils.text_decorations import HtmlDecoration
 from handlers.handlers_texts import (
     MESSAGE_TEMPLATE_DEFINITIONS,
     MONEY_EMOJI,
@@ -414,8 +415,12 @@ def message_to_html(message: Any) -> str:
     if isinstance(html_text, str):
         return html_text
 
-    # This fallback is for lightweight test doubles; aiogram 3.25+ uses
-    # HtmlDecoration, including custom_emoji entities and UTF-16 offsets.
+    entities = getattr(message, "entities", None)
+    if entities:
+        return HtmlDecoration().unparse(text, entities)
+
+    # Lightweight test doubles and pre-3.25 Message objects may not expose
+    # html_text. Keep plain text safe rather than treating it as trusted HTML.
     return escape(text, quote=False)
 
 

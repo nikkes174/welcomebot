@@ -490,18 +490,22 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             start_keyboard(),
         )
 
-    async def test_bot_menu_exposes_only_start_and_admin(self):
+    async def test_bot_menu_exposes_start_admin_and_payment_support(self):
         bot = SimpleNamespace(
             set_my_commands=AsyncMock(),
             set_chat_menu_button=AsyncMock(),
         )
-        with patch("bot.PRIVATE_CHANNEL_ID", -1001):
+        with patch.object(
+            application_bot.private_subscription_service,
+            "check_channel_access",
+            new=AsyncMock(),
+        ):
             await application_bot.on_startup(bot)
 
         commands = bot.set_my_commands.await_args.args[0]
         self.assertEqual(
             [command.command for command in commands],
-            ["start", "admin"],
+            ["start", "admin", "paysupport"],
         )
 
     async def test_channel_button_opens_channel_and_guide_button_is_separate(self):
