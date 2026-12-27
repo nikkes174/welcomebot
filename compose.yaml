@@ -6,12 +6,7 @@ services:
       BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in the environment or .env}
       ADMIN: ${ADMIN:-}
       DATA_DIR: /app/data
-      YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:-}
-      YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:-}
-      YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
-      GROUP_BACK_ID: ${GROUP_BACK_ID:-}
-      GROUP_SHOULDERS_ID: ${GROUP_SHOULDERS_ID:-}
-      GROUP_ARMS_ID: ${GROUP_ARMS_ID:-}
+      PRIVATE_CHANNEL_ID: ${PRIVATE_CHANNEL_ID:?Set PRIVATE_CHANNEL_ID in the environment or .env}
     volumes:
       - welcomebot_data:/app/data
 

@@ -29,6 +29,40 @@ ADMINS = [int(admin_id.strip()) for admin_id in admin_env.split(",") if admin_id
 
 CHANNEL_ID = -1003859908342
 
+
+def _private_channel_id() -> Optional[int]:
+    value = os.getenv("PRIVATE_CHANNEL_ID", "").strip()
+    if not value:
+        return None
+    try:
+        channel_id = int(value)
+    except ValueError:
+        logging.warning(
+            "PRIVATE_CHANNEL_ID is not a valid Telegram chat ID; "
+            "paid channel access is disabled."
+        )
+        return None
+    if channel_id >= 0:
+        logging.warning(
+            "PRIVATE_CHANNEL_ID must be a negative Telegram channel ID; "
+            "paid channel access is disabled."
+        )
+        return None
+    return channel_id
+
+
+PRIVATE_CHANNEL_ID = _private_channel_id()
+try:
+    SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS = max(
+        5,
+        int(os.getenv("SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS", "60")),
+    )
+except ValueError:
+    logging.warning(
+        "SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS is invalid; using 60 seconds."
+    )
+    SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS = 60
+
 CHANNEL_LINK = "https://t.me/+EWQG05ykyCpjM2Iy"
 
 GROUP_LINK = "https://t.me/test_fit_chat"

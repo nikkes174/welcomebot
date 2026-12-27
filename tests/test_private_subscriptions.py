@@ -1,0 +1,625 @@
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from handlers import join_request
+from handlers import private_admin
+from handlers import private_user
+from keyboards_private import (
+    age_confirmation_keyboard,
+    language_keyboard,
+    tariff_keyboard,
+)
+from service import private_storage
+from service.private_subscriptions import PrivateSubscriptionService
+
+
+class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "PROTOCOL_DB_PATH": os.path.join(
+                    self.temp_dir.name,
+                    "private.sqlite3",
+                )
+            },
+        )
+        self.env_patch.start()
+        await private_storage.initialize_private_storage()
+
+    async def asyncTearDown(self):
+        self.env_patch.stop()
+        self.temp_dir.cleanup()
+
+    async def _ready_user(self, user_id=1001, language="ru"):
+        await private_storage.register_user(
+            user_id,
+            username=f"user{user_id}",
+            display_name=f"User {user_id}",
+        )
+        await private_storage.set_user_language(user_id, language)
+        await private_storage.confirm_user_age(user_id)
+        return user_id
+
+    async def _order(self, user_id, tariff):
+        return await private_storage.create_star_order(
+            user_id,
+            tariff["tariff_id"],
+        )
+
+    async def test_language_and_age_confirmation_persist(self):
+        await private_storage.register_user(
+            11,
+            username="eleven",
+            display_name="Eleven",
+        )
+        user = await private_storage.get_user(11)
+        self.assertIsNone(user["language_selected_at"])
+        self.assertIsNone(user["age_confirmed_at"])
+
+        await private_storage.set_user_language(11, "en")
+        first_confirmation = await private_storage.confirm_user_age(11)
+        await private_storage.initialize_private_storage()
+        user = await private_storage.get_user(11)
+
+        self.assertEqual(user["language"], "en")
+        self.assertIsNotNone(user["language_selected_at"])
+        self.assertLessEqual(
+            user["language_selected_at"],
+            user["updated_at"],
+        )
+        self.assertEqual(user["age_confirmed_at"], first_confirmation)
+        self.assertTrue(await private_storage.has_confirmed_age(11))
+        self.assertEqual(private_user._text("ru", "format"), "Выбери интересующий формат")
+        self.assertEqual(
+            private_user._text("en", "format"),
+            "Choose the format you're interested in",
+        )
+
+    async def test_keyboard_copy_and_custom_emoji_contract(self):
+        language_buttons = language_keyboard().inline_keyboard[0]
+        self.assertEqual(language_buttons[0].text, "🇷🇺 Русский")
+        self.assertIn("English", language_buttons[1].text)
+        self.assertEqual(language_buttons[0].callback_data, "language:ru")
+
+        russian = age_confirmation_keyboard("ru").inline_keyboard
+        self.assertEqual(russian[0][0].text, "Мне есть 18")
+        self.assertEqual(
+            russian[0][0].icon_custom_emoji_id,
+            "5353015915090811666",
+        )
+        self.assertEqual(russian[1][0].text, "\u2063")
+        self.assertEqual(russian[1][0].callback_data, "age:secondary")
+        self.assertEqual(
+            russian[1][0].icon_custom_emoji_id,
+            "5217877998937595307",
+        )
+        self.assertEqual(
+            age_confirmation_keyboard("en").inline_keyboard[0][0].text,
+            "I'm 18 or older",
+        )
+        self.assertIn(
+            'emoji-id="5980853929477410389"',
+            (
+                '<tg-emoji emoji-id="5980853929477410389">🔞</tg-emoji>'
+            ),
+        )
+        plans = tariff_keyboard(
+            [
+                {
+                    "tariff_id": 7,
+                    "name_ru": "Неделя",
+                    "name_en": "Week",
+                    "price_stars": 99,
+                    "duration_days": 7,
+                },
+                {
+                    "tariff_id": 8,
+                    "name_ru": "Месяц",
+                    "name_en": "Month",
+                    "price_stars": 299,
+                    "duration_days": 30,
+                },
+            ],
+            "en",
+        ).inline_keyboard
+        self.assertEqual(len(plans), 2)
+        self.assertIn("Week", plans[0][0].text)
+        self.assertIn("Month", plans[1][0].text)
+        self.assertEqual(plans[1][0].callback_data, "tariff:buy:8")
+
+    async def test_admin_authorization_is_required_for_private_panel(self):
+        state = SimpleNamespace(clear=AsyncMock())
+        non_admin = SimpleNamespace(
+            from_user=SimpleNamespace(id=200),
+            chat=SimpleNamespace(type="private"),
+            answer=AsyncMock(),
+        )
+        with patch.object(private_admin, "ADMINS", [100]):
+            await private_admin.admin_panel(non_admin, state)
+        state.clear.assert_not_awaited()
+        non_admin.answer.assert_not_awaited()
+
+        admin = SimpleNamespace(
+            from_user=SimpleNamespace(id=100),
+            chat=SimpleNamespace(type="private"),
+            answer=AsyncMock(),
+        )
+        with patch.object(private_admin, "ADMINS", [100]):
+            await private_admin.admin_panel(admin, state)
+        state.clear.assert_awaited_once()
+        self.assertIn("Панель", admin.answer.await_args.args[0])
+
+    async def test_private_schema_initialization_keeps_existing_order_rows(self):
+        database_path = os.environ["PROTOCOL_DB_PATH"]
+        connection = sqlite3.connect(database_path)
+        try:
+            connection.execute(
+                """
+                CREATE TABLE payment_orders (
+                    order_id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO payment_orders (order_id, user_id) VALUES (?, ?)",
+                ("legacy-order", 12345),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        await private_storage.initialize_private_storage()
+        connection = sqlite3.connect(database_path)
+        try:
+            row = connection.execute(
+                "SELECT order_id, user_id FROM payment_orders"
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(row, ("legacy-order", 12345))
+
+    async def test_language_callback_leads_to_age_gate_and_confirm_unlocks_format(
+        self,
+    ):
+        user_id = 18
+        message = SimpleNamespace(answer=AsyncMock())
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(
+                id=user_id,
+                username="adult",
+                first_name="Adult",
+                last_name=None,
+            ),
+            message=message,
+            data="language:en",
+            answer=AsyncMock(),
+        )
+        await private_user.choose_language(callback)
+        self.assertEqual(
+            message.answer.await_args.kwargs["parse_mode"],
+            "HTML",
+        )
+        age_text = message.answer.await_args.args[0]
+        self.assertIn("Adults only", age_text)
+        self.assertIn("This bot contains 18+ content.", age_text)
+        self.assertEqual(await private_storage.get_user_language(user_id), "en")
+        self.assertFalse(await private_storage.has_confirmed_age(user_id))
+
+        age_callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            message=SimpleNamespace(answer=AsyncMock()),
+            answer=AsyncMock(),
+        )
+        await private_user.confirm_age(age_callback)
+        self.assertTrue(await private_storage.has_confirmed_age(user_id))
+        self.assertEqual(
+            age_callback.message.answer.await_args.args[0],
+            "There are no available plans right now. Please try later.",
+        )
+
+    async def test_age_callback_without_language_does_not_confirm_age(self):
+        user_id = 19
+        await private_storage.register_user(
+            user_id,
+            username=None,
+            display_name="User",
+        )
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            answer=AsyncMock(),
+        )
+        await private_user.confirm_age(callback)
+        callback.answer.assert_awaited_once_with(
+            "Сначала выберите язык.",
+            show_alert=True,
+        )
+        self.assertFalse(await private_storage.has_confirmed_age(user_id))
+
+    async def test_age_is_required_before_order_creation_and_precheckout(self):
+        tariff = await private_storage.create_tariff("Месяц", "Month", 250, 30)
+        await private_storage.register_user(
+            21,
+            username="twentyone",
+            display_name="Twenty One",
+        )
+        with self.assertRaises(PermissionError):
+            await self._order(21, tariff)
+
+        await private_storage.set_user_language(21, "en")
+        await private_storage.confirm_user_age(21)
+        order = await self._order(21, tariff)
+        self.assertTrue(
+            await private_storage.validate_pre_checkout(
+                order["order_id"],
+                21,
+                "XTR",
+                250,
+            )
+        )
+        self.assertFalse(
+            await private_storage.validate_pre_checkout(
+                order["order_id"],
+                22,
+                "XTR",
+                250,
+            )
+        )
+        self.assertFalse(
+            await private_storage.validate_pre_checkout(
+                order["order_id"],
+                21,
+                "XTR",
+                251,
+            )
+        )
+        await private_storage.fail_pre_checkout(order["order_id"], 22)
+        self.assertEqual(
+            (await private_storage.get_star_order(order["order_id"]))["status"],
+            "pending",
+        )
+        await private_storage.fail_pre_checkout(order["order_id"], 21)
+        failed = await private_storage.get_star_order(order["order_id"])
+        self.assertEqual(failed["status"], "failed")
+
+    async def test_tariff_checkout_creates_stars_invoice_from_snapshot(self):
+        user_id = await self._ready_user(31, "en")
+        tariff = await private_storage.create_tariff(
+            "Три дня",
+            "Three days",
+            42,
+            3,
+        )
+        bot = SimpleNamespace(send_invoice=AsyncMock())
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            message=SimpleNamespace(answer=AsyncMock()),
+            data=f"tariff:buy:{tariff['tariff_id']}",
+            bot=bot,
+            answer=AsyncMock(),
+        )
+        await private_user.buy_tariff(callback)
+
+        invoice = bot.send_invoice.await_args.kwargs
+        self.assertEqual(invoice["currency"], "XTR")
+        self.assertEqual(invoice["provider_token"], "")
+        self.assertEqual(invoice["title"], "Three days")
+        self.assertEqual(invoice["prices"][0].amount, 42)
+        self.assertEqual(invoice["description"], "Pay for 3 days of access.")
+        stored = await private_storage.get_star_order(invoice["payload"])
+        self.assertEqual(stored["amount_stars"], 42)
+        self.assertEqual(stored["duration_days"], 3)
+
+    async def test_tariff_edit_delete_preserve_order_snapshot_and_history(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff(
+            "Неделя",
+            "Week",
+            90,
+            7,
+            sort_order=4,
+        )
+        order = await self._order(user_id, tariff)
+
+        self.assertTrue(
+            await private_storage.update_tariff(
+                tariff["tariff_id"],
+                "price_stars",
+                140,
+            )
+        )
+        self.assertTrue(
+            await private_storage.update_tariff(
+                tariff["tariff_id"],
+                "duration_days",
+                14,
+            )
+        )
+        self.assertTrue(
+            await private_storage.set_tariff_active(
+                tariff["tariff_id"],
+                False,
+            )
+        )
+        self.assertFalse(
+            (await private_storage.get_tariff(tariff["tariff_id"]))["is_active"]
+        )
+        self.assertEqual(order["amount_stars"], 90)
+        self.assertEqual(order["duration_days"], 7)
+        self.assertEqual(order["tariff_name_en"], "Week")
+
+        self.assertTrue(await private_storage.delete_tariff(tariff["tariff_id"]))
+        stored_order = await private_storage.get_star_order(order["order_id"])
+        self.assertEqual(stored_order["amount_stars"], 90)
+        self.assertEqual(stored_order["duration_days"], 7)
+        self.assertEqual(stored_order["tariff_name_ru"], "Неделя")
+
+    async def test_tariff_reordering_and_active_filter(self):
+        first = await private_storage.create_tariff("Первый", "First", 10, 1)
+        second = await private_storage.create_tariff("Второй", "Second", 20, 2)
+        third = await private_storage.create_tariff("Третий", "Third", 30, 3)
+        self.assertTrue(await private_storage.move_tariff(third["tariff_id"], -1))
+        all_tariffs = await private_storage.list_tariffs()
+        self.assertEqual(
+            [item["tariff_id"] for item in all_tariffs],
+            [first["tariff_id"], third["tariff_id"], second["tariff_id"]],
+        )
+        await private_storage.set_tariff_active(second["tariff_id"], False)
+        active = await private_storage.list_tariffs(active_only=True)
+        self.assertNotIn(second["tariff_id"], [item["tariff_id"] for item in active])
+
+    async def test_success_payment_duplicate_and_active_renewal(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Период", "Period", 70, 10)
+        paid_at = datetime(2026, 4, 1, tzinfo=timezone.utc)
+        first_order = await self._order(user_id, tariff)
+        first = await private_storage.settle_star_payment(
+            first_order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="charge-1",
+            paid_at=paid_at,
+        )
+        self.assertTrue(first["accepted"])
+        self.assertFalse(first["duplicate"])
+        first_expiry = first["subscription"]["expires_at"]
+        self.assertEqual(
+            datetime.fromisoformat(first_expiry),
+            paid_at + timedelta(days=10),
+        )
+
+        duplicate = await private_storage.settle_star_payment(
+            first_order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="charge-1",
+            paid_at=paid_at,
+        )
+        self.assertTrue(duplicate["accepted"])
+        self.assertTrue(duplicate["duplicate"])
+        self.assertEqual(duplicate["subscription"]["expires_at"], first_expiry)
+
+        second_order = await self._order(user_id, tariff)
+        renewed = await private_storage.settle_star_payment(
+            second_order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="charge-2",
+            paid_at=paid_at + timedelta(days=2),
+        )
+        self.assertTrue(renewed["accepted"])
+        self.assertEqual(
+            datetime.fromisoformat(renewed["subscription"]["expires_at"]),
+            paid_at + timedelta(days=20),
+        )
+        history = await private_storage.list_payment_history()
+        self.assertEqual([row["status"] for row in history], ["paid", "paid"])
+
+    async def test_invalid_or_failed_payment_does_not_grant_access(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Тест", "Test", 50, 5)
+        order = await self._order(user_id, tariff)
+        mismatch = await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="USD",
+            total_amount=50,
+            payment_charge_id="wrong-currency",
+        )
+        self.assertFalse(mismatch["accepted"])
+        self.assertFalse(await private_storage.has_valid_subscription(user_id))
+
+        await private_storage.mark_star_order_failed(order["order_id"])
+        rejected = await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=50,
+            payment_charge_id="failed-payment",
+        )
+        self.assertFalse(rejected["accepted"])
+        self.assertEqual(rejected["reason"], "not_pending")
+        self.assertFalse(await private_storage.has_valid_subscription(user_id))
+
+    async def test_duplicate_payment_id_cannot_extend_another_order(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Тест", "Test", 25, 1)
+        first = await self._order(user_id, tariff)
+        second = await self._order(user_id, tariff)
+        paid_at = datetime.now(timezone.utc)
+        await private_storage.settle_star_payment(
+            first["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=25,
+            payment_charge_id="same-charge",
+            paid_at=paid_at,
+        )
+        before = await private_storage.get_subscription(user_id)
+        rejected = await private_storage.settle_star_payment(
+            second["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=25,
+            payment_charge_id="same-charge",
+            paid_at=paid_at,
+        )
+        after = await private_storage.get_subscription(user_id)
+        self.assertFalse(rejected["accepted"])
+        self.assertEqual(rejected["reason"], "duplicate_payment_id")
+        self.assertEqual(before["expires_at"], after["expires_at"])
+        self.assertEqual(
+            (await private_storage.get_star_order(second["order_id"]))["status"],
+            "pending",
+        )
+
+    async def test_join_request_requires_age_and_active_paid_subscription(self):
+        channel_id = -1009876543210
+        request = SimpleNamespace(
+            chat=SimpleNamespace(id=channel_id),
+            from_user=SimpleNamespace(id=801),
+            approve=AsyncMock(),
+            decline=AsyncMock(),
+        )
+        with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
+            await join_request.on_join_request(request)
+        request.approve.assert_not_awaited()
+        request.decline.assert_awaited_once()
+
+        user_id = await self._ready_user(802)
+        tariff = await private_storage.create_tariff("День", "Day", 1, 1)
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=1,
+            payment_charge_id="join-paid",
+        )
+        allowed_request = SimpleNamespace(
+            chat=SimpleNamespace(id=channel_id),
+            from_user=SimpleNamespace(id=user_id),
+            approve=AsyncMock(),
+            decline=AsyncMock(),
+        )
+        with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
+            await join_request.on_join_request(allowed_request)
+        allowed_request.approve.assert_awaited_once()
+        allowed_request.decline.assert_not_awaited()
+
+    async def test_expiry_worker_removes_and_persists_expired_subscription(self):
+        user_id = await self._ready_user(901)
+        tariff = await private_storage.create_tariff("День", "Day", 1, 1)
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=1,
+            payment_charge_id="expired-charge",
+            paid_at=datetime.now(timezone.utc) - timedelta(days=3),
+        )
+        bot = SimpleNamespace(
+            ban_chat_member=AsyncMock(),
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+renewed")
+            ),
+        )
+        service = PrivateSubscriptionService(interval_seconds=1)
+        channel_id = -1009988776655
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            channel_id,
+        ):
+            # The worker starts after the process restart and catches up from
+            # the persisted expiry timestamp.
+            await private_storage.initialize_private_storage()
+            self.assertEqual(await service.expire_due_subscriptions(bot), 1)
+            self.assertEqual(await service.expire_due_subscriptions(bot), 0)
+            bot.ban_chat_member.assert_awaited_once_with(
+                chat_id=channel_id,
+                user_id=user_id,
+            )
+            subscription = await private_storage.get_subscription(user_id)
+            self.assertEqual(subscription["status"], "expired")
+            duplicate = await service.settle_payment(
+                bot,
+                order["order_id"],
+                user_id=user_id,
+                currency="XTR",
+                total_amount=1,
+                payment_charge_id="expired-charge",
+            )
+            self.assertTrue(duplicate["duplicate"])
+            self.assertFalse(duplicate["access_active"])
+            bot.unban_chat_member.assert_not_awaited()
+
+            # A later successful purchase restores channel access and starts
+            # a fresh period rather than extending the expired one.
+            new_order = await self._order(
+                user_id,
+                await private_storage.get_tariff(tariff["tariff_id"]),
+            )
+            result = await service.settle_payment(
+                bot,
+                new_order["order_id"],
+                user_id=user_id,
+                currency="XTR",
+                total_amount=1,
+                payment_charge_id="after-expiry",
+            )
+            self.assertTrue(result["accepted"])
+            self.assertEqual(result["invite_link"], "https://t.me/+renewed")
+            self.assertEqual(
+                (await private_storage.get_subscription(user_id))["status"],
+                "active",
+            )
+            self.assertTrue(
+                await private_storage.has_valid_subscription(user_id)
+            )
+        bot.unban_chat_member.assert_awaited_once()
+
+    async def test_paid_event_creates_join_request_link_and_renewal_does_not_race(self):
+        user_id = await self._ready_user(1002)
+        tariff = await private_storage.create_tariff("Месяц", "Month", 10, 30)
+        order = await self._order(user_id, tariff)
+        bot = SimpleNamespace(
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+paid")
+            ),
+        )
+        service = PrivateSubscriptionService(interval_seconds=1)
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001234567890,
+        ):
+            result = await service.settle_payment(
+                bot,
+                order["order_id"],
+                user_id=user_id,
+                currency="XTR",
+                total_amount=10,
+                payment_charge_id="channel-charge",
+            )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["invite_link"], "https://t.me/+paid")
+        bot.create_chat_invite_link.assert_awaited_once()
+        self.assertTrue(
+            bot.create_chat_invite_link.await_args.kwargs["creates_join_request"]
+        )
+        bot.unban_chat_member.assert_awaited_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

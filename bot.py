@@ -3,87 +3,61 @@ import logging
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommandScopeDefault, MenuButtonCommands, BotCommand
+from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
 
-from config import BOT_TOKEN, ADMINS, CHANNEL_ID
-from handlers.user import router as user_router
-from handlers.admin import (
-    cancel_admin_background_tasks,
-    router as admin_router,
-)
+from config import BOT_TOKEN, PRIVATE_CHANNEL_ID
 from handlers.join_request import router as join_router
-from handlers.group_access import router as group_access_router
-from service.file_storage import migrate_legacy_storage
-from service.group_access import check_group_permissions
-from service.message_templates import initialize_message_templates_storage
-from service.protocol_storage import initialize_protocol_storage
-from service.payment import payment_service
-from service.scheduled_messages import scheduled_message_processor
+from handlers.private_admin import router as private_admin_router
+from handlers.private_user import router as private_user_router
+from service.private_storage import initialize_private_storage
+from service.private_subscriptions import private_subscription_service
+
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 
-async def on_startup(bot: Bot, admin_ids: list[int]):
-    try:
-        chat = await bot.get_chat(CHANNEL_ID)
-        print("CHANNEL OK:", chat.title, chat.id)
-    except Exception as e:
-        print("CHANNEL ERROR:", e)
-    commands = [
-        BotCommand(command="start", description="Перезапуск бота"),
-        BotCommand(command="admin", description="Панель админа"),
-    ]
 
-    # Команды в меню
+async def on_startup(bot: Bot) -> None:
+    commands = [
+        BotCommand(command="start", description="Выбрать язык / Start"),
+        BotCommand(command="admin", description="Панель администратора"),
+    ]
     await bot.set_my_commands(
         commands,
-        scope=BotCommandScopeDefault()
+        scope=BotCommandScopeDefault(),
     )
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    if PRIVATE_CHANNEL_ID is None:
+        logging.error(
+            "PRIVATE_CHANNEL_ID is not configured. Payments can be received, "
+            "but channel access cannot be granted or expired."
+        )
 
-    # Кнопка "Меню" слева от поля ввода
-    await bot.set_chat_menu_button(
-        menu_button=MenuButtonCommands()
-    )
 
-
-
-async def main():
-    await asyncio.to_thread(migrate_legacy_storage)
-    await initialize_protocol_storage()
-    await initialize_message_templates_storage()
-
+async def main() -> None:
+    await initialize_private_storage()
     bot = Bot(token=BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
+    dispatcher = Dispatcher(storage=MemoryStorage())
+    dispatcher.include_router(private_user_router)
+    dispatcher.include_router(private_admin_router)
+    dispatcher.include_router(join_router)
 
-    dp.include_router(user_router)
-    dp.include_router(admin_router)
-    dp.include_router(join_router)
-    dp.include_router(group_access_router)
     me = await bot.get_me()
-    logging.info(f"🤖 Бот запущен: @{me.username} ({me.id})")
-
-    # 🔥 ВОТ ЗДЕСЬ
-    await on_startup(bot, ADMINS)
-    await check_group_permissions(bot, me.id)
-    await payment_service.start(bot)
-    try:
-        await scheduled_message_processor.start(bot)
-    except Exception:
-        logging.exception("Could not start purchase reminder processor")
+    logging.info("Bot started: @%s (%s)", me.username, me.id)
+    await on_startup(bot)
+    await private_subscription_service.start(bot)
 
     try:
-        allowed_updates = set(dp.resolve_used_update_types())
+        allowed_updates = set(dispatcher.resolve_used_update_types())
         allowed_updates.add("chat_join_request")
-        await dp.start_polling(
+        await dispatcher.start_polling(
             bot,
             allowed_updates=sorted(allowed_updates),
         )
     finally:
-        await scheduled_message_processor.stop()
-        await payment_service.stop()
-        await cancel_admin_background_tasks()
+        await private_subscription_service.stop()
         await bot.session.close()
 
 

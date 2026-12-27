@@ -16,3 +16,9 @@ class AdminMessageTemplateState(StatesGroup):
     waiting_for_text = State()
     reviewing_text = State()
     confirming_restore = State()
+
+
+class PrivateAdminState(StatesGroup):
+    waiting_for_tariff = State()
+    waiting_for_tariff_field = State()
+    waiting_for_photo = State()

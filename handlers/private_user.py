@@ -1,0 +1,418 @@
+"""Bilingual user flow for paid access to the private channel."""
+
+import logging
+from datetime import datetime
+
+from aiogram import F, Router, types
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import CommandStart
+
+from keyboards_private import (
+    access_link_keyboard,
+    age_confirmation_keyboard,
+    language_keyboard,
+    retry_access_keyboard,
+    tariff_keyboard,
+)
+from service import private_storage
+from service.private_subscriptions import (
+    PrivateChannelNotConfigured,
+    private_subscription_service,
+)
+
+
+router = Router()
+router.message.filter(F.chat.type == "private")
+router.callback_query.filter(F.message.chat.type == "private")
+
+
+COPY = {
+    "ru": {
+        "choose_language": "Выберите язык:",
+        "age_title": "Только для совершеннолетних",
+        "age_body": (
+            "Этот бот содержит материалы 18+.\n\n"
+            "Нажимая кнопку ниже, ты подтверждаешь, что тебе исполнилось "
+            "18 лет и ты согласен с правилами использования бота."
+        ),
+        "format": "Выбери интересующий формат",
+        "no_tariffs": "Пока нет доступных тарифов. Попробуй позже.",
+        "unavailable": "Этот тариф сейчас недоступен. Обнови список тарифов.",
+        "invoice_description": "Оплата доступа на {days} дн.",
+        "payment_error": "Не удалось создать счёт. Попробуй позже.",
+        "checkout_error": "Счёт недействителен или уже неактуален.",
+        "paid": "Оплата подтверждена. Доступ активирован до {date}.",
+        "paid_link_error": (
+            "Оплата подтверждена, но ссылку не удалось подготовить. "
+            "Нажми кнопку ниже, чтобы запросить её ещё раз."
+        ),
+        "payment_unverified": (
+            "Не удалось подтвердить этот платёж. Доступ не выдан. "
+            "Если списание произошло, свяжись с администратором."
+        ),
+        "paid_processing_error": (
+            "Оплата получена, но не удалось активировать доступ. "
+            "Свяжись с администратором."
+        ),
+        "no_active_access": "Активная подписка не найдена.",
+        "link_error": (
+            "Не удалось создать ссылку сейчас. Попробуй ещё раз позже."
+        ),
+        "link_ready": "Твоя ссылка для вступления в закрытый канал:",
+    },
+    "en": {
+        "choose_language": "Choose a language:",
+        "age_title": "Adults only",
+        "age_body": (
+            "This bot contains 18+ content.\n\n"
+            "By pressing the button below, you confirm that you are at "
+            "least 18 years old and agree to the bot's terms of use."
+        ),
+        "format": "Choose the format you're interested in",
+        "no_tariffs": "There are no available plans right now. Please try later.",
+        "unavailable": "This plan is no longer available. Refresh the plan list.",
+        "invoice_description": "Pay for {days} days of access.",
+        "payment_error": "Could not create an invoice. Please try again later.",
+        "checkout_error": "This invoice is invalid or no longer available.",
+        "paid": "Payment confirmed. Your access is active until {date}.",
+        "paid_link_error": (
+            "Payment confirmed, but the invite link could not be prepared. "
+            "Press the button below to request it again."
+        ),
+        "payment_unverified": (
+            "This payment could not be verified. Access was not granted. "
+            "If you were charged, contact the administrator."
+        ),
+        "paid_processing_error": (
+            "Payment was received, but access could not be activated. "
+            "Please contact the administrator."
+        ),
+        "no_active_access": "No active subscription was found.",
+        "link_error": "Could not create an invite link. Please try again later.",
+        "link_ready": "Your private channel invite link:",
+    },
+}
+
+
+def _text(language: str, key: str, **values: object) -> str:
+    selected = language if language in COPY else "ru"
+    return COPY[selected][key].format(**values)
+
+
+def _display_name(user: types.User) -> str:
+    name = " ".join(
+        part for part in (user.first_name, user.last_name) if part
+    ).strip()
+    return name or str(user.id)
+
+
+async def _register_user(user: types.User) -> dict:
+    return await private_storage.register_user(
+        user.id,
+        username=user.username,
+        display_name=_display_name(user),
+    )
+
+
+async def _show_age_confirmation(message: types.Message, language: str) -> None:
+    text = (
+        f'<tg-emoji emoji-id="5980853929477410389">🔞</tg-emoji> '
+        f"<b>{_text(language, 'age_title')}</b>\n\n"
+        f"{_text(language, 'age_body')}"
+    )
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        reply_markup=age_confirmation_keyboard(language),
+    )
+
+
+async def _show_format(message: types.Message, language: str) -> None:
+    tariffs = await private_storage.list_tariffs(active_only=True)
+    keyboard = tariff_keyboard(tariffs, language)
+    photo_id = await private_storage.get_setting("welcome_photo_file_id")
+    caption = _text(language, "format")
+    if not tariffs:
+        if photo_id:
+            try:
+                await message.answer_photo(photo=photo_id, caption=caption)
+            except TelegramAPIError:
+                logging.exception("Could not send the configured welcome photo")
+        else:
+            await message.answer(caption)
+        await message.answer(_text(language, "no_tariffs"))
+        return
+    if photo_id:
+        try:
+            await message.answer_photo(
+                photo=photo_id,
+                caption=caption,
+                reply_markup=keyboard,
+            )
+            return
+        except TelegramAPIError:
+            logging.exception("Could not send the configured welcome photo")
+    await message.answer(caption, reply_markup=keyboard)
+
+
+async def _continue_after_language(
+    message: types.Message,
+    user_id: int,
+    language: str,
+) -> None:
+    user = await private_storage.get_user(user_id)
+    if user is None or not user.get("age_confirmed_at"):
+        await _show_age_confirmation(message, language)
+        return
+    await _show_format(message, language)
+
+
+@router.message(CommandStart())
+async def start(message: types.Message) -> None:
+    if message.from_user is None:
+        return
+    await _register_user(message.from_user)
+    await message.answer(
+        "Выберите язык:",
+        reply_markup=language_keyboard(),
+    )
+
+
+@router.callback_query(F.data.in_({"language:ru", "language:en"}))
+async def choose_language(callback: types.CallbackQuery) -> None:
+    language = (callback.data or "").split(":", 1)[1]
+    await _register_user(callback.from_user)
+    await private_storage.set_user_language(callback.from_user.id, language)
+    await callback.answer()
+    await _continue_after_language(
+        callback.message,
+        callback.from_user.id,
+        language,
+    )
+
+
+@router.callback_query(F.data == "age:confirm")
+async def confirm_age(callback: types.CallbackQuery) -> None:
+    user = await private_storage.get_user(callback.from_user.id)
+    if user is None or not user.get("language_selected_at"):
+        await callback.answer("Сначала выберите язык.", show_alert=True)
+        return
+    language = user["language"]
+    await private_storage.confirm_user_age(callback.from_user.id)
+    await callback.answer()
+    await _show_format(callback.message, language)
+
+
+@router.callback_query(F.data == "age:secondary")
+async def age_secondary_action(callback: types.CallbackQuery) -> None:
+    await callback.answer()
+
+
+async def _require_age(callback: types.CallbackQuery) -> tuple[bool, str]:
+    user = await private_storage.get_user(callback.from_user.id)
+    language = user["language"] if user else "ru"
+    if user is None or not user.get("age_confirmed_at"):
+        await callback.answer(
+            _text(language, "checkout_error"),
+            show_alert=True,
+        )
+        return False, language
+    return True, language
+
+
+@router.callback_query(F.data.startswith("tariff:buy:"))
+async def buy_tariff(callback: types.CallbackQuery) -> None:
+    allowed, language = await _require_age(callback)
+    if not allowed:
+        return
+    try:
+        tariff_id = int((callback.data or "").rsplit(":", 1)[1])
+        tariff = await private_storage.get_tariff(tariff_id)
+    except (ValueError, IndexError):
+        tariff = None
+    if tariff is None or not tariff["is_active"]:
+        await callback.answer(_text(language, "unavailable"), show_alert=True)
+        return
+
+    await callback.answer()
+    try:
+        order = await private_storage.create_star_order(
+            callback.from_user.id,
+            tariff_id,
+        )
+        tariff_name = (
+            order["tariff_name_ru"]
+            if language == "ru"
+            else order["tariff_name_en"]
+        )
+        title = _truncate(tariff_name, 32)
+        description = _truncate(
+            _text(
+                language,
+                "invoice_description",
+                days=order["duration_days"],
+            ),
+            255,
+        )
+        await callback.bot.send_invoice(
+            chat_id=callback.from_user.id,
+            title=title,
+            description=description,
+            payload=order["order_id"],
+            provider_token="",
+            currency="XTR",
+            prices=[
+                types.LabeledPrice(
+                    label=_truncate(tariff_name, 32),
+                    amount=order["amount_stars"],
+                )
+            ],
+        )
+    except (PermissionError, LookupError):
+        await callback.message.answer(_text(language, "unavailable"))
+    except Exception:
+        logging.exception(
+            "Could not create Telegram Stars invoice for user %s",
+            callback.from_user.id,
+        )
+        await callback.message.answer(_text(language, "payment_error"))
+        if "order" in locals():
+            await private_storage.mark_star_order_failed(order["order_id"])
+
+
+def _truncate(value: str, max_length: int) -> str:
+    result = ""
+    used_units = 0
+    for char in value:
+        char_units = len(char.encode("utf-16-le")) // 2
+        if used_units + char_units > max_length:
+            break
+        result += char
+        used_units += char_units
+    if result == value:
+        return result
+    while result and used_units + 1 > max_length:
+        last = result[-1]
+        result = result[:-1]
+        used_units -= len(last.encode("utf-16-le")) // 2
+    return result + "…"
+
+
+@router.pre_checkout_query()
+async def pre_checkout(query: types.PreCheckoutQuery) -> None:
+    language = await private_storage.get_user_language(query.from_user.id)
+    try:
+        valid = await private_storage.validate_pre_checkout(
+            query.invoice_payload,
+            query.from_user.id,
+            query.currency,
+            query.total_amount,
+        )
+        if not valid:
+            await private_storage.fail_pre_checkout(
+                query.invoice_payload,
+                query.from_user.id,
+            )
+    except Exception:
+        logging.exception(
+            "Could not validate Telegram Stars pre-checkout for user %s",
+            query.from_user.id,
+        )
+        valid = False
+    if valid:
+        await query.answer(ok=True)
+        return
+    await query.answer(
+        ok=False,
+        error_message=_text(language, "checkout_error"),
+    )
+
+
+@router.message(F.successful_payment)
+async def successful_payment(message: types.Message) -> None:
+    if message.from_user is None or message.successful_payment is None:
+        return
+    await _register_user(message.from_user)
+    language = await private_storage.get_user_language(message.from_user.id)
+    payment = message.successful_payment
+    try:
+        result = await private_subscription_service.settle_payment(
+            message.bot,
+            payment.invoice_payload,
+            user_id=message.from_user.id,
+            currency=payment.currency,
+            total_amount=payment.total_amount,
+            payment_charge_id=payment.telegram_payment_charge_id,
+        )
+    except Exception:
+        logging.exception(
+            "Could not record Telegram Stars payment for user %s",
+            message.from_user.id,
+        )
+        await message.answer(_text(language, "paid_processing_error"))
+        return
+    if not result["accepted"]:
+        logging.warning(
+            "Rejected a Telegram Stars payment update for user %s: %s",
+            message.from_user.id,
+            result.get("reason"),
+        )
+        await message.answer(_text(language, "payment_unverified"))
+        return
+    if result.get("duplicate") and not result.get("access_active"):
+        await message.answer(_text(language, "no_active_access"))
+        return
+
+    expires_at = datetime.fromisoformat(
+        result["subscription"]["expires_at"]
+    )
+    expires_text = expires_at.strftime("%Y-%m-%d")
+    if result.get("invite_link"):
+        await message.answer(
+            _text(language, "paid", date=expires_text),
+            reply_markup=access_link_keyboard(
+                result["invite_link"],
+                language,
+            ),
+        )
+        return
+    await message.answer(
+        _text(language, "paid_link_error"),
+        reply_markup=retry_access_keyboard(language),
+    )
+
+
+@router.callback_query(F.data == "subscription:get_link")
+async def get_subscription_link(callback: types.CallbackQuery) -> None:
+    allowed, language = await _require_age(callback)
+    if not allowed:
+        return
+    try:
+        link = await private_subscription_service.create_invite_link(
+            callback.bot,
+            callback.from_user.id,
+        )
+    except PrivateChannelNotConfigured:
+        logging.error("Cannot create channel invite: PRIVATE_CHANNEL_ID unset")
+        link = None
+    except Exception:
+        logging.exception(
+            "Could not create a subscription invite for user %s",
+            callback.from_user.id,
+        )
+        link = None
+    await callback.answer()
+    if link is None:
+        if not await private_storage.has_valid_subscription(
+            callback.from_user.id
+        ):
+            await callback.message.answer(
+                _text(language, "no_active_access")
+            )
+        else:
+            await callback.message.answer(_text(language, "link_error"))
+        return
+    await callback.message.answer(
+        _text(language, "link_ready"),
+        reply_markup=access_link_keyboard(link, language),
+    )

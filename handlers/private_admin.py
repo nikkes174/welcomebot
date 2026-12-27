@@ -1,0 +1,524 @@
+"""Russian-language administration for private-channel subscriptions."""
+
+from html import escape
+
+from aiogram import F, Router, types
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+
+from config import ADMINS
+from keyboards_private import (
+    confirm_tariff_delete_keyboard,
+    private_admin_keyboard,
+    private_photo_keyboard,
+    private_tariff_editor_keyboard,
+    private_tariffs_keyboard,
+)
+from service import private_storage
+from service.states import PrivateAdminState
+
+
+router = Router()
+EDITABLE_FIELDS = {
+    "name_ru": "Название на русском",
+    "name_en": "Название на английском",
+    "price_stars": "Стоимость в Telegram Stars",
+    "duration_days": "Продолжительность доступа в днях",
+    "sort_order": "Порядок отображения",
+}
+STATUS_NAMES = {
+    "active": "Активна",
+    "expired": "Истекла",
+    "expiring": "Завершается",
+}
+PAYMENT_STATUS_NAMES = {
+    "pending": "Ожидает оплаты",
+    "paid": "Оплачен",
+    "failed": "Не прошёл",
+}
+
+
+def is_admin_private(event) -> bool:
+    user = getattr(event, "from_user", None)
+    chat = getattr(event, "chat", None)
+    if chat is None:
+        chat = getattr(getattr(event, "message", None), "chat", None)
+    return bool(
+        user
+        and user.id in ADMINS
+        and chat
+        and chat.type == "private"
+    )
+
+
+async def _show_home(message: types.Message) -> None:
+    await message.answer(
+        "Панель администратора",
+        reply_markup=private_admin_keyboard(),
+    )
+
+
+async def _show_tariffs(message: types.Message) -> None:
+    tariffs = await private_storage.list_tariffs()
+    if not tariffs:
+        text = "Тарифов пока нет."
+    else:
+        text = "Тарифы (✅ включён, ⏸ отключён):"
+    await message.answer(text, reply_markup=private_tariffs_keyboard(tariffs))
+
+
+async def _show_tariff(message: types.Message, tariff_id: int) -> None:
+    tariff = await private_storage.get_tariff(tariff_id)
+    if tariff is None:
+        await message.answer("Тариф не найден.")
+        return
+    status = "Включён" if tariff["is_active"] else "Отключён"
+    await message.answer(
+        f"<b>{escape(tariff['name_ru'])}</b>\n"
+        f"Название EN: {escape(tariff['name_en'])}\n"
+        f"Стоимость: {tariff['price_stars']} ⭐\n"
+        f"Доступ: {tariff['duration_days']} дн.\n"
+        f"Порядок: {tariff['sort_order']}\n"
+        f"Статус: {status}",
+        parse_mode="HTML",
+        reply_markup=private_tariff_editor_keyboard(tariff),
+    )
+
+
+@router.message(Command("admin"))
+async def admin_panel(message: types.Message, state: FSMContext) -> None:
+    if not is_admin_private(message):
+        return
+    await state.clear()
+    await _show_home(message)
+
+
+@router.message(Command("cancel"))
+async def cancel_operation(message: types.Message, state: FSMContext) -> None:
+    if not is_admin_private(message):
+        return
+    if await state.get_state() is None:
+        await message.answer("Сейчас нет активной операции.")
+        return
+    await state.clear()
+    await message.answer("Операция отменена. Данные не изменены.")
+    await _show_home(message)
+
+
+@router.callback_query(F.data == "private_admin:home")
+async def admin_home(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    await state.clear()
+    await callback.answer()
+    await _show_home(callback.message)
+
+
+@router.callback_query(F.data == "private_admin:tariffs")
+async def tariffs_menu(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    await state.clear()
+    await callback.answer()
+    await _show_tariffs(callback.message)
+
+
+@router.callback_query(F.data == "private_admin:tariff_add")
+async def add_tariff_start(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if await state.get_state() is not None:
+        await callback.answer("Сначала заверши текущую операцию.", show_alert=True)
+        return
+    await state.set_state(PrivateAdminState.waiting_for_tariff)
+    await callback.answer()
+    await callback.message.answer(
+        "Отправь четыре строки:\n"
+        "1. Название на русском\n"
+        "2. Название на английском\n"
+        "3. Стоимость в Stars (целое число)\n"
+        "4. Длительность доступа в днях\n\n"
+        "Новый тариф будет включён и добавлен в конец списка. "
+        "Для отмены отправь /cancel."
+    )
+
+
+@router.message(PrivateAdminState.waiting_for_tariff)
+async def add_tariff_receive(
+    message: types.Message,
+    state: FSMContext,
+) -> None:
+    if not is_admin_private(message):
+        await state.clear()
+        return
+    values = (message.text or "").splitlines()
+    if len(values) != 4:
+        await message.answer(
+            "Нужно отправить ровно четыре строки: RU, EN, цена Stars, "
+            "длительность в днях."
+        )
+        return
+    try:
+        price = int(values[2].strip())
+        days = int(values[3].strip())
+    except ValueError:
+        await message.answer(
+            "Стоимость и длительность должны быть целыми числами."
+        )
+        return
+    try:
+        tariff = await private_storage.create_tariff(
+            values[0],
+            values[1],
+            price,
+            days,
+        )
+    except (ValueError, OverflowError) as error:
+        await message.answer(
+            f"Не удалось создать тариф: {escape(str(error))}\n"
+            "Проверь названия, стоимость и длительность."
+        )
+        return
+    await state.clear()
+    await message.answer("Тариф создан.")
+    await _show_tariff(message, tariff["tariff_id"])
+
+
+@router.callback_query(F.data.startswith("private_admin:tariff:"))
+async def open_tariff(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    try:
+        tariff_id = int((callback.data or "").rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный тариф.", show_alert=True)
+        return
+    await callback.answer()
+    await _show_tariff(callback.message, tariff_id)
+
+
+@router.callback_query(F.data.startswith("private_admin:edit:"))
+async def edit_tariff_start(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    try:
+        tariff_id = int(parts[2])
+    except ValueError:
+        await callback.answer("Некорректный тариф.", show_alert=True)
+        return
+    field = parts[3]
+    tariff = await private_storage.get_tariff(tariff_id)
+    if tariff is None or field not in EDITABLE_FIELDS:
+        await callback.answer("Тариф или поле не найдены.", show_alert=True)
+        return
+    if await state.get_state() is not None:
+        await callback.answer("Сначала заверши текущую операцию.", show_alert=True)
+        return
+    await state.set_state(PrivateAdminState.waiting_for_tariff_field)
+    await state.update_data(tariff_id=tariff_id, field=field)
+    await callback.answer()
+    await callback.message.answer(
+        f"Отправь новое значение для поля «{EDITABLE_FIELDS[field]}».\n"
+        "Для отмены отправь /cancel."
+    )
+
+
+@router.message(PrivateAdminState.waiting_for_tariff_field)
+async def edit_tariff_receive(
+    message: types.Message,
+    state: FSMContext,
+) -> None:
+    if not is_admin_private(message):
+        await state.clear()
+        return
+    data = await state.get_data()
+    field = data.get("field")
+    tariff_id = data.get("tariff_id")
+    if field not in EDITABLE_FIELDS or not isinstance(tariff_id, int):
+        await state.clear()
+        await message.answer("Сессия изменения устарела. Открой тариф заново.")
+        return
+    raw_value = (message.text or "").strip()
+    if field in {"price_stars", "duration_days", "sort_order"}:
+        try:
+            value = int(raw_value)
+        except ValueError:
+            await message.answer("Для этого поля нужно отправить целое число.")
+            return
+    else:
+        value = raw_value
+    try:
+        changed = await private_storage.update_tariff(
+            tariff_id,
+            field,
+            value,
+        )
+    except (ValueError, OverflowError) as error:
+        await message.answer(
+            f"Некорректное значение: {escape(str(error))}. Отправь другое."
+        )
+        return
+    await state.clear()
+    if not changed:
+        await message.answer("Тариф не найден.")
+        return
+    await message.answer("Изменение сохранено.")
+    await _show_tariff(message, tariff_id)
+
+
+@router.callback_query(F.data.startswith("private_admin:toggle:"))
+async def toggle_tariff(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    try:
+        tariff_id = int((callback.data or "").rsplit(":", 1)[1])
+        tariff = await private_storage.get_tariff(tariff_id)
+    except ValueError:
+        tariff = None
+    if tariff is None:
+        await callback.answer("Тариф не найден.", show_alert=True)
+        return
+    await private_storage.set_tariff_active(
+        tariff_id,
+        not tariff["is_active"],
+    )
+    await callback.answer("Статус тарифа изменён.")
+    await _show_tariff(callback.message, tariff_id)
+
+
+@router.callback_query(F.data.startswith("private_admin:move:"))
+async def move_tariff(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    try:
+        tariff_id = int(parts[2])
+        direction = int(parts[3])
+        changed = await private_storage.move_tariff(tariff_id, direction)
+    except (IndexError, ValueError):
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    await callback.answer(
+        "Порядок изменён." if changed else "Дальше переместить нельзя."
+    )
+    await _show_tariff(callback.message, tariff_id)
+
+
+@router.callback_query(F.data.startswith("private_admin:delete:"))
+async def delete_tariff_prompt(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    try:
+        tariff_id = int((callback.data or "").rsplit(":", 1)[1])
+        tariff = await private_storage.get_tariff(tariff_id)
+    except ValueError:
+        tariff = None
+    if tariff is None:
+        await callback.answer("Тариф не найден.", show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.answer(
+        "Удалить тариф «"
+        f"{escape(tariff['name_ru'])}»? История заказов и платежей "
+        "сохранится.",
+        parse_mode="HTML",
+        reply_markup=confirm_tariff_delete_keyboard(tariff_id),
+    )
+
+
+@router.callback_query(F.data.startswith("private_admin:delete_confirm:"))
+async def delete_tariff_confirm(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    try:
+        tariff_id = int((callback.data or "").rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный тариф.", show_alert=True)
+        return
+    deleted = await private_storage.delete_tariff(tariff_id)
+    await callback.answer("Тариф удалён." if deleted else "Тариф не найден.")
+    await _show_tariffs(callback.message)
+
+
+@router.callback_query(F.data == "private_admin:photo")
+async def photo_menu(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    photo_id = await private_storage.get_setting("welcome_photo_file_id")
+    await callback.answer()
+    await callback.message.answer(
+        "Фото приветственного экрана: "
+        + ("загружено." if photo_id else "не загружено."),
+        reply_markup=private_photo_keyboard(bool(photo_id)),
+    )
+
+
+@router.callback_query(F.data == "private_admin:photo_upload")
+async def photo_upload_start(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if await state.get_state() is not None:
+        await callback.answer(
+            "Сначала заверши текущую операцию через /cancel.",
+            show_alert=True,
+        )
+        return
+    await state.set_state(PrivateAdminState.waiting_for_photo)
+    await callback.answer()
+    await callback.message.answer(
+        "Отправь фотографию. Она заменит текущую. Для отмены — /cancel."
+    )
+
+
+@router.message(PrivateAdminState.waiting_for_photo)
+async def photo_upload_receive(
+    message: types.Message,
+    state: FSMContext,
+) -> None:
+    if not is_admin_private(message):
+        await state.clear()
+        return
+    if not message.photo:
+        await message.answer("Нужно отправить фотографию.")
+        return
+    await private_storage.set_setting(
+        "welcome_photo_file_id",
+        message.photo[-1].file_id,
+    )
+    await state.clear()
+    await message.answer("Фото приветственного экрана сохранено.")
+    photo_id = await private_storage.get_setting("welcome_photo_file_id")
+    await message.answer(
+        "Фото приветственного экрана: загружено.",
+        reply_markup=private_photo_keyboard(bool(photo_id)),
+    )
+
+
+@router.callback_query(F.data == "private_admin:photo_clear")
+async def photo_clear(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    await private_storage.set_setting("welcome_photo_file_id", "")
+    await callback.answer("Фото удалено.")
+    await callback.message.answer(
+        "Фото приветственного экрана удалено.",
+        reply_markup=private_photo_keyboard(False),
+    )
+
+
+def _person_label(row: dict) -> str:
+    username = row.get("username")
+    name = row.get("display_name") or "Без имени"
+    return f"@{username} ({row['user_id']})" if username else (
+        f"{name} ({row['user_id']})"
+    )
+
+
+def _utf16_length(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
+
+
+async def _send_blocks(
+    message: types.Message,
+    title: str,
+    blocks: list[str],
+) -> None:
+    current = title
+    for block in blocks:
+        candidate = f"{current}\n\n{block}" if current else block
+        if current and _utf16_length(candidate) > 3600:
+            await message.answer(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        await message.answer(current)
+
+
+@router.callback_query(F.data == "private_admin:subscriptions")
+async def subscriptions_list(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    rows = await private_storage.list_subscriptions(20)
+    await callback.answer()
+    if not rows:
+        await callback.message.answer("Подписок пока нет.")
+        return
+    blocks = []
+    for row in rows:
+        blocks.append(
+            "\n".join(
+                (
+                    _person_label(row),
+                    f"Тариф: {row['tariff_name_ru']}",
+                    f"Оплачен: {row['paid_at']}",
+                    f"Доступ до: {row['expires_at']}",
+                    f"Статус: {STATUS_NAMES.get(row['status'], row['status'])}",
+                )
+            )
+        )
+    await _send_blocks(callback.message, "Подписки (последние 20):", blocks)
+
+
+@router.callback_query(F.data == "private_admin:payments")
+async def payment_history(callback: types.CallbackQuery) -> None:
+    if not is_admin_private(callback):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    rows = await private_storage.list_payment_history(30)
+    await callback.answer()
+    if not rows:
+        await callback.message.answer("История платежей пока пуста.")
+        return
+    blocks = []
+    for row in rows:
+        paid_at = row["paid_at"] or "не оплачен"
+        blocks.append(
+            "\n".join(
+                (
+                    _person_label(row),
+                    f"Тариф: {row['tariff_name_ru']}",
+                    f"Стоимость: {row['amount_stars']} ⭐",
+                    f"Длительность: {row['duration_days']} дн.",
+                    (
+                        "Статус: "
+                        f"{PAYMENT_STATUS_NAMES.get(row['status'], row['status'])}"
+                    ),
+                    f"Дата оплаты: {paid_at}",
+                )
+            )
+        )
+    await _send_blocks(
+        callback.message,
+        "История платежей (последние 30):",
+        blocks,
+    )

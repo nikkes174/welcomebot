@@ -490,16 +490,13 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
             start_keyboard(),
         )
 
-    async def test_reminders_command_is_not_in_the_bot_menu(self):
+    async def test_bot_menu_exposes_only_start_and_admin(self):
         bot = SimpleNamespace(
-            get_chat=AsyncMock(
-                return_value=SimpleNamespace(title="Channel", id=-1001)
-            ),
             set_my_commands=AsyncMock(),
             set_chat_menu_button=AsyncMock(),
         )
-        with patch("builtins.print"):
-            await application_bot.on_startup(bot, [1001])
+        with patch("bot.PRIVATE_CHANNEL_ID", -1001):
+            await application_bot.on_startup(bot)
 
         commands = bot.set_my_commands.await_args.args[0]
         self.assertEqual(

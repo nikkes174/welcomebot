@@ -584,19 +584,17 @@ class GroupAccessTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await service.stop()
 
-    async def test_docker_and_env_example_include_optional_group_ids(self):
+    async def test_docker_and_env_example_configure_private_channel_only(self):
         project_root = Path(__file__).resolve().parents[1]
         compose = (project_root / "compose.yaml").read_text(encoding="utf-8")
         env_example = (project_root / ".env.example").read_text(
             encoding="utf-8"
         )
-        for name in (
-            "GROUP_BACK_ID",
-            "GROUP_SHOULDERS_ID",
-            "GROUP_ARMS_ID",
-        ):
-            self.assertIn(name, compose)
-            self.assertIn(f"{name}=", env_example)
+        self.assertIn("PRIVATE_CHANNEL_ID", compose)
+        self.assertIn("PRIVATE_CHANNEL_ID=", env_example)
+        self.assertNotIn("GROUP_BACK_ID", compose)
+        self.assertNotIn("GROUP_SHOULDERS_ID", compose)
+        self.assertNotIn("GROUP_ARMS_ID", compose)
 
 
 if __name__ == "__main__":
