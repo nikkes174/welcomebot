@@ -455,7 +455,7 @@ async def successful_payment(message: types.Message) -> None:
     expires_at = datetime.fromisoformat(
         result["subscription"]["expires_at"]
     )
-    expires_text = expires_at.strftime("%Y-%m-%d")
+    expires_text = private_storage.subscription_end_date(expires_at).isoformat()
     if result.get("invite_link"):
         await message.answer(
             _text(language, "paid", date=expires_text),
@@ -504,4 +504,17 @@ async def get_subscription_link(callback: types.CallbackQuery) -> None:
     await callback.message.answer(
         _text(language, "link_ready"),
         reply_markup=access_link_keyboard(link, language),
+    )
+
+
+@router.callback_query(F.data == "subscription:renew")
+async def renew_subscription(callback: types.CallbackQuery) -> None:
+    allowed, language = await _require_age(callback)
+    if not allowed:
+        return
+    await callback.answer()
+    await _show_format(
+        callback.message,
+        language,
+        callback.from_user.id,
     )

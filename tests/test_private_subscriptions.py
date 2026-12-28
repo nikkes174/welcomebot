@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.methods import SendMessage
 from handlers import join_request
 from handlers import private_admin
 from handlers import private_user
@@ -13,6 +15,7 @@ from keyboards_private import (
     age_confirmation_keyboard,
     language_keyboard,
     private_admin_list_keyboard,
+    subscription_renewal_keyboard,
     tariff_keyboard,
 )
 from service import private_storage
@@ -143,6 +146,14 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             with_link.inline_keyboard[0][0].callback_data,
             "subscription:get_link",
         )
+        renewal_button = subscription_renewal_keyboard("ru").inline_keyboard[0][0]
+        self.assertEqual(renewal_button.text, "Продлить подписку")
+        self.assertEqual(renewal_button.callback_data, "subscription:renew")
+        self.assertEqual(renewal_button.style, "success")
+        self.assertEqual(
+            subscription_renewal_keyboard("en").inline_keyboard[0][0].text,
+            "Renew subscription",
+        )
 
     async def test_admin_authorization_is_required_for_private_panel(self):
         state = SimpleNamespace(clear=AsyncMock())
@@ -233,6 +244,23 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             age_callback.message.answer.await_args.args[0],
             "There are no available plans right now. Please try later.",
         )
+
+    async def test_subscription_renew_button_opens_existing_tariff_screen(self):
+        user_id = await self._ready_user(language="en")
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            message=SimpleNamespace(),
+            answer=AsyncMock(),
+        )
+        with patch.object(
+            private_user,
+            "_show_format",
+            new_callable=AsyncMock,
+        ) as show_format:
+            await private_user.renew_subscription(callback)
+
+        callback.answer.assert_awaited_once_with()
+        show_format.assert_awaited_once_with(callback.message, "en", user_id)
 
     async def test_age_callback_without_language_does_not_confirm_age(self):
         user_id = 19
@@ -413,7 +441,9 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         first_expiry = first["subscription"]["expires_at"]
         self.assertEqual(
             datetime.fromisoformat(first_expiry),
-            paid_at + timedelta(days=10),
+            datetime(2026, 4, 11, tzinfo=private_storage.MOSCOW_TZ).astimezone(
+                timezone.utc
+            ),
         )
 
         duplicate = await private_storage.settle_star_payment(
@@ -440,10 +470,423 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(renewed["accepted"])
         self.assertEqual(
             datetime.fromisoformat(renewed["subscription"]["expires_at"]),
-            paid_at + timedelta(days=20),
+            datetime(2026, 4, 21, tzinfo=private_storage.MOSCOW_TZ).astimezone(
+                timezone.utc
+            ),
         )
         history = await private_storage.list_payment_history()
         self.assertEqual([row["status"] for row in history], ["paid", "paid"])
+
+    async def test_calendar_expiry_migration_is_idempotent_and_never_shortens(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Период", "Period", 70, 10)
+        order = await self._order(user_id, tariff)
+        payment = await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="legacy-expiry",
+            paid_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
+        )
+        legacy_expiry = datetime(
+            2026,
+            4,
+            11,
+            9,
+            30,
+            tzinfo=timezone.utc,
+        )
+        self.assertTrue(payment["accepted"])
+
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            connection.execute(
+                "UPDATE private_subscriptions SET expires_at = ? WHERE user_id = ?",
+                (legacy_expiry.isoformat(), user_id),
+            )
+            connection.execute(
+                """
+                DELETE FROM private_settings WHERE setting_key = ?
+                """,
+                (private_storage.SUBSCRIPTION_EXPIRY_MIGRATION_KEY,),
+            )
+            connection.execute(
+                "DELETE FROM private_subscription_reminders WHERE user_id = ?",
+                (user_id,),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        expected_expiry = datetime.combine(
+            legacy_expiry.astimezone(private_storage.MOSCOW_TZ).date()
+            + timedelta(days=1),
+            datetime.min.time(),
+            private_storage.MOSCOW_TZ,
+        ).astimezone(timezone.utc)
+        await private_storage.initialize_private_storage()
+        migrated = await private_storage.get_subscription(user_id)
+        self.assertEqual(
+            datetime.fromisoformat(migrated["expires_at"]),
+            expected_expiry,
+        )
+        self.assertGreaterEqual(
+            datetime.fromisoformat(migrated["expires_at"]),
+            legacy_expiry,
+        )
+
+        await private_storage.initialize_private_storage()
+        second_migration = await private_storage.get_subscription(user_id)
+        self.assertEqual(second_migration["expires_at"], migrated["expires_at"])
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            reminder_count = connection.execute(
+                """
+                SELECT COUNT(*) FROM private_subscription_reminders
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(reminder_count, 2)
+
+    async def test_expiry_is_due_at_moscow_midnight_after_inclusive_end_date(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Период", "Period", 70, 3)
+        order = await self._order(user_id, tariff)
+        result = await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="calendar-boundary",
+            paid_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
+        )
+        self.assertTrue(result["accepted"])
+        expires_at = datetime.fromisoformat(
+            result["subscription"]["expires_at"]
+        )
+        expected_deadline = datetime(
+            2026,
+            4,
+            4,
+            tzinfo=private_storage.MOSCOW_TZ,
+        ).astimezone(timezone.utc)
+        self.assertEqual(expires_at, expected_deadline)
+        self.assertEqual(
+            private_storage.subscription_end_date(expires_at).isoformat(),
+            "2026-04-03",
+        )
+        self.assertEqual(
+            await private_storage.get_due_subscriptions(
+                expires_at - timedelta(seconds=1)
+            ),
+            [],
+        )
+        self.assertEqual(
+            len(await private_storage.get_due_subscriptions(expires_at)),
+            1,
+        )
+
+    async def test_subscription_reminders_are_localized_persistent_and_unique(self):
+        user_id = await self._ready_user(language="en")
+        tariff = await private_storage.create_tariff("Period", "Period", 70, 4)
+        order = await self._order(user_id, tariff)
+        result = await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="reminder-copy",
+            paid_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
+        )
+        self.assertTrue(result["accepted"])
+        bot = SimpleNamespace(send_message=AsyncMock())
+        service = PrivateSubscriptionService()
+        before_end = datetime(2026, 4, 3, 9, tzinfo=timezone.utc)
+        final_day = datetime(2026, 4, 4, 9, tzinfo=timezone.utc)
+
+        self.assertEqual(
+            await service.process_due_subscription_reminders(bot, before_end),
+            1,
+        )
+        self.assertEqual(
+            bot.send_message.await_args.kwargs["text"],
+            "Your subscription ends tomorrow. Renew to keep your access.",
+        )
+        markup = bot.send_message.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            markup.inline_keyboard[0][0].callback_data,
+            "subscription:renew",
+        )
+        self.assertEqual(markup.inline_keyboard[0][0].style, "success")
+        self.assertEqual(
+            await service.process_due_subscription_reminders(
+                bot,
+                before_end + timedelta(minutes=1),
+            ),
+            0,
+        )
+
+        await private_storage.set_user_language(user_id, "ru")
+        self.assertEqual(
+            await service.process_due_subscription_reminders(bot, final_day),
+            1,
+        )
+        self.assertEqual(
+            bot.send_message.await_args.kwargs["text"],
+            "Сегодня последний день подписки. Продли её, чтобы сохранить доступ.",
+        )
+        restarted_service = PrivateSubscriptionService()
+        self.assertEqual(
+            await restarted_service.process_due_subscription_reminders(
+                bot,
+                final_day + timedelta(minutes=1),
+            ),
+            0,
+        )
+        self.assertEqual(bot.send_message.await_count, 2)
+
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            statuses = connection.execute(
+                """
+                SELECT reminder_type, status
+                FROM private_subscription_reminders
+                WHERE user_id = ? ORDER BY reminder_type
+                """,
+                (user_id,),
+            ).fetchall()
+        finally:
+            connection.close()
+        self.assertEqual(
+            statuses,
+            [("day_before", "sent"), ("last_day", "sent")],
+        )
+
+    async def test_temporary_telegram_reminder_error_retries_persistently(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Period", "Period", 70, 4)
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="reminder-retry",
+            paid_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
+        )
+        retry = TelegramRetryAfter(
+            method=SendMessage(chat_id=user_id, text=""),
+            message="Please retry",
+            retry_after=60,
+        )
+        bot = SimpleNamespace(
+            send_message=AsyncMock(side_effect=[retry, None])
+        )
+        service = PrivateSubscriptionService()
+        send_time = datetime(2026, 4, 3, 9, tzinfo=timezone.utc)
+
+        self.assertEqual(
+            await service.process_due_subscription_reminders(bot, send_time),
+            0,
+        )
+        self.assertEqual(
+            await service.process_due_subscription_reminders(
+                bot,
+                send_time + timedelta(seconds=59),
+            ),
+            0,
+        )
+        self.assertEqual(
+            await service.process_due_subscription_reminders(
+                bot,
+                send_time + timedelta(seconds=60),
+            ),
+            1,
+        )
+        self.assertEqual(bot.send_message.await_count, 2)
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            row = connection.execute(
+                """
+                SELECT status, attempts FROM private_subscription_reminders
+                WHERE user_id = ? AND reminder_type = 'day_before'
+                """,
+                (user_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(row, ("sent", 2))
+
+    async def test_uncertain_telegram_network_failure_is_not_retried(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Period", "Period", 70, 4)
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="reminder-network",
+            paid_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
+        )
+        network_error = TelegramNetworkError(
+            method=SendMessage(chat_id=user_id, text=""),
+            message="Connection closed",
+        )
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=network_error))
+        service = PrivateSubscriptionService()
+        send_time = datetime(2026, 4, 3, 9, tzinfo=timezone.utc)
+
+        self.assertEqual(
+            await service.process_due_subscription_reminders(bot, send_time),
+            0,
+        )
+        self.assertEqual(
+            await PrivateSubscriptionService().process_due_subscription_reminders(
+                bot,
+                send_time + timedelta(minutes=1),
+            ),
+            0,
+        )
+        bot.send_message.assert_awaited_once()
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            row = connection.execute(
+                """
+                SELECT status, last_error FROM private_subscription_reminders
+                WHERE user_id = ? AND reminder_type = 'day_before'
+                """,
+                (user_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(row[0], "failed")
+        self.assertIn("outcome unknown", row[1])
+
+    async def test_renewal_cancels_old_pending_reminders(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Period", "Period", 70, 10)
+        paid_at = datetime(2026, 4, 1, tzinfo=timezone.utc)
+        first_order = await self._order(user_id, tariff)
+        first = await private_storage.settle_star_payment(
+            first_order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="reminder-old",
+            paid_at=paid_at,
+        )
+        second_order = await self._order(user_id, tariff)
+        second = await private_storage.settle_star_payment(
+            second_order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="reminder-new",
+            paid_at=paid_at + timedelta(days=2),
+        )
+        self.assertTrue(first["accepted"])
+        self.assertTrue(second["accepted"])
+        self.assertGreater(
+            datetime.fromisoformat(second["subscription"]["expires_at"]),
+            datetime.fromisoformat(first["subscription"]["expires_at"]),
+        )
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            statuses = connection.execute(
+                """
+                SELECT expires_at, status
+                FROM private_subscription_reminders
+                WHERE user_id = ? ORDER BY expires_at, reminder_type
+                """,
+                (user_id,),
+            ).fetchall()
+        finally:
+            connection.close()
+        old_statuses = [
+            status
+            for expires_at, status in statuses
+            if expires_at == first["subscription"]["expires_at"]
+        ]
+        new_statuses = [
+            status
+            for expires_at, status in statuses
+            if expires_at == second["subscription"]["expires_at"]
+        ]
+        self.assertEqual(old_statuses, ["canceled", "canceled"])
+        self.assertEqual(new_statuses, ["pending", "pending"])
+
+    async def test_missed_subscription_reminders_are_not_sent_late(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Period", "Period", 70, 4)
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="reminder-missed",
+            paid_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        service = PrivateSubscriptionService()
+        after_expiry = datetime(2026, 4, 5, 0, tzinfo=private_storage.MOSCOW_TZ)
+        self.assertEqual(
+            await service.process_due_subscription_reminders(bot, after_expiry),
+            0,
+        )
+        bot.send_message.assert_not_awaited()
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            statuses = connection.execute(
+                """
+                SELECT status FROM private_subscription_reminders
+                WHERE user_id = ? ORDER BY reminder_type
+                """,
+                (user_id,),
+            ).fetchall()
+        finally:
+            connection.close()
+        self.assertEqual(statuses, [("skipped",), ("skipped",)])
+
+    async def test_payment_after_noon_does_not_send_already_missed_reminder(self):
+        user_id = await self._ready_user()
+        tariff = await private_storage.create_tariff("Day", "Day", 70, 1)
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=70,
+            payment_charge_id="reminder-created-late",
+            paid_at=datetime(2026, 4, 3, 10, tzinfo=timezone.utc),
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        service = PrivateSubscriptionService()
+        self.assertEqual(
+            await service.process_due_subscription_reminders(
+                bot,
+                datetime(2026, 4, 3, 10, tzinfo=timezone.utc),
+            ),
+            0,
+        )
+        bot.send_message.assert_not_awaited()
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            statuses = connection.execute(
+                """
+                SELECT status FROM private_subscription_reminders
+                WHERE user_id = ? ORDER BY reminder_type
+                """,
+                (user_id,),
+            ).fetchall()
+        finally:
+            connection.close()
+        self.assertEqual(statuses, [("skipped",), ("skipped",)])
 
     async def test_invalid_or_failed_payment_does_not_grant_access(self):
         user_id = await self._ready_user()

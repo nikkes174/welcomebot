@@ -4,14 +4,18 @@ import asyncio
 import os
 import sqlite3
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from config import PROTOCOL_DB_PATH
 
 
 MAX_STARS_PRICE = 1_000_000_000
 MAX_ACCESS_DAYS = 36_500
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+SUBSCRIPTION_EXPIRY_MIGRATION_KEY = "calendar_expiry_version"
+SUBSCRIPTION_EXPIRY_MIGRATION_VERSION = "1"
 TARIFF_EDITABLE_FIELDS = frozenset(
     {"name_ru", "name_en", "price_stars", "duration_days", "sort_order"}
 )
@@ -32,6 +36,72 @@ def _parse_timestamp(value: str) -> datetime:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def subscription_end_date(expires_at: str | datetime) -> date:
+    """Return the final Moscow calendar date covered by a subscription."""
+    deadline = (
+        _parse_timestamp(expires_at)
+        if isinstance(expires_at, str)
+        else _as_utc(expires_at)
+    )
+    return deadline.astimezone(MOSCOW_TZ).date() - timedelta(days=1)
+
+
+def _subscription_reminder_schedule(
+    expires_at: str,
+) -> tuple[tuple[str, datetime], ...]:
+    end_date = subscription_end_date(expires_at)
+    return (
+        (
+            "day_before",
+            datetime.combine(
+                end_date - timedelta(days=1),
+                time(hour=12),
+                MOSCOW_TZ,
+            ),
+        ),
+        (
+            "last_day",
+            datetime.combine(end_date, time(hour=12), MOSCOW_TZ),
+        ),
+    )
+
+
+def _schedule_subscription_reminders(
+    connection: sqlite3.Connection,
+    user_id: int,
+    expires_at: str,
+    created_at: str | None = None,
+) -> None:
+    now = created_at or _timestamp()
+    for reminder_type, scheduled_at in _subscription_reminder_schedule(
+        expires_at
+    ):
+        connection.execute(
+            """
+            INSERT INTO private_subscription_reminders (
+                user_id, expires_at, reminder_type, scheduled_at, status,
+                attempts, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+            ON CONFLICT(user_id, expires_at, reminder_type) DO NOTHING
+            """,
+            (
+                user_id,
+                expires_at,
+                reminder_type,
+                _timestamp(scheduled_at),
+                now,
+                now,
+            ),
+        )
 
 
 def _database_path() -> str:
@@ -116,6 +186,30 @@ async def initialize_private_storage() -> None:
             CREATE INDEX IF NOT EXISTS ix_private_subscriptions_expiry
             ON private_subscriptions(status, expires_at);
 
+            CREATE TABLE IF NOT EXISTS private_subscription_reminders (
+                user_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                reminder_type TEXT NOT NULL
+                    CHECK (reminder_type IN ('day_before', 'last_day')),
+                scheduled_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (
+                        status IN (
+                            'pending', 'sending', 'sent', 'canceled',
+                            'skipped', 'failed'
+                        )
+                    ),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retry_at TEXT,
+                claimed_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, expires_at, reminder_type)
+            );
+            CREATE INDEX IF NOT EXISTS ix_private_subscription_reminders_due
+            ON private_subscription_reminders(status, scheduled_at, retry_at);
+
             CREATE TABLE IF NOT EXISTS private_settings (
                 setting_key TEXT PRIMARY KEY,
                 setting_value TEXT NOT NULL,
@@ -133,6 +227,79 @@ async def initialize_private_storage() -> None:
             connection.execute(
                 "ALTER TABLE private_users ADD COLUMN language_selected_at TEXT"
             )
+
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            migration = connection.execute(
+                """
+                SELECT setting_value FROM private_settings
+                WHERE setting_key = ?
+                """,
+                (SUBSCRIPTION_EXPIRY_MIGRATION_KEY,),
+            ).fetchone()
+            if (
+                migration is None
+                or migration["setting_value"]
+                != SUBSCRIPTION_EXPIRY_MIGRATION_VERSION
+            ):
+                rows = connection.execute(
+                    """
+                    SELECT user_id, expires_at FROM private_subscriptions
+                    WHERE status = 'active'
+                    """
+                ).fetchall()
+                for row in rows:
+                    old_expiry = _parse_timestamp(row["expires_at"])
+                    deadline_date = (
+                        old_expiry.astimezone(MOSCOW_TZ).date()
+                        + timedelta(days=1)
+                    )
+                    new_expiry = datetime.combine(
+                        deadline_date,
+                        time.min,
+                        MOSCOW_TZ,
+                    )
+                    connection.execute(
+                        """
+                        UPDATE private_subscriptions
+                        SET expires_at = ?
+                        WHERE user_id = ? AND status = 'active'
+                        """,
+                        (_timestamp(new_expiry), row["user_id"]),
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO private_settings (
+                        setting_key, setting_value, updated_at
+                    )
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(setting_key) DO UPDATE SET
+                        setting_value = excluded.setting_value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        SUBSCRIPTION_EXPIRY_MIGRATION_KEY,
+                        SUBSCRIPTION_EXPIRY_MIGRATION_VERSION,
+                        _timestamp(),
+                    ),
+                )
+
+            active_subscriptions = connection.execute(
+                """
+                SELECT user_id, expires_at FROM private_subscriptions
+                WHERE status = 'active'
+                """
+            ).fetchall()
+            for subscription in active_subscriptions:
+                _schedule_subscription_reminders(
+                    connection,
+                    subscription["user_id"],
+                    subscription["expires_at"],
+                )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
 
     await asyncio.to_thread(_with_connection, operation)
 
@@ -677,13 +844,19 @@ async def settle_star_payment(
                 "SELECT * FROM private_subscriptions WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
-            now_utc = now.astimezone(timezone.utc)
-            base = now_utc
+            now_utc = _as_utc(now)
+            base_date = now_utc.astimezone(MOSCOW_TZ).date()
             if existing and existing["status"] == "active":
                 current_expiry = _parse_timestamp(existing["expires_at"])
                 if current_expiry > now_utc:
-                    base = current_expiry
-            expires_at = base + timedelta(days=order["duration_days"])
+                    base_date = current_expiry.astimezone(MOSCOW_TZ).date()
+            expires_at = datetime.combine(
+                base_date + timedelta(days=order["duration_days"]),
+                time.min,
+                MOSCOW_TZ,
+            )
+            expires_at_utc = expires_at.astimezone(timezone.utc)
+            expires_at_text = _timestamp(expires_at_utc)
 
             connection.execute(
                 """
@@ -716,8 +889,24 @@ async def settle_star_payment(
                     order["tariff_name_en"],
                     order_id,
                     paid_at_text,
-                    _timestamp(expires_at),
+                    expires_at_text,
                 ),
+            )
+            connection.execute(
+                """
+                UPDATE private_subscription_reminders
+                SET status = 'canceled', claimed_at = NULL, retry_at = NULL,
+                    updated_at = ?
+                WHERE user_id = ? AND expires_at <> ?
+                  AND status IN ('pending', 'sending')
+                """,
+                (paid_at_text, user_id, expires_at_text),
+            )
+            _schedule_subscription_reminders(
+                connection,
+                user_id,
+                expires_at_text,
+                paid_at_text,
             )
             stored_order = connection.execute(
                 "SELECT * FROM private_orders WHERE order_id = ?",
@@ -805,6 +994,7 @@ async def mark_subscription_expired(
     now = _timestamp()
 
     def operation(connection: sqlite3.Connection) -> bool:
+        connection.execute("BEGIN IMMEDIATE")
         cursor = connection.execute(
             """
             UPDATE private_subscriptions
@@ -814,7 +1004,219 @@ async def mark_subscription_expired(
             """,
             (user_id, expected_expires_at, now),
         )
+        if cursor.rowcount == 1:
+            connection.execute(
+                """
+                UPDATE private_subscription_reminders
+                SET status = 'canceled', claimed_at = NULL, retry_at = NULL,
+                    updated_at = ?
+                WHERE user_id = ? AND expires_at = ?
+                  AND status IN ('pending', 'sending')
+                """,
+                (now, user_id, expected_expires_at),
+            )
+        connection.commit()
         return cursor.rowcount == 1
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def get_due_subscription_reminders(
+    now: datetime | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    if limit <= 0:
+        return []
+    current = _timestamp(_as_utc(now or _now()))
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT * FROM private_subscription_reminders
+                WHERE status = 'pending' AND scheduled_at <= ?
+                  AND (retry_at IS NULL OR retry_at <= ?)
+                ORDER BY scheduled_at, user_id
+                LIMIT ?
+                """,
+                (current, current, limit),
+            ).fetchall()
+        ],
+    )
+
+
+async def claim_subscription_reminder(
+    user_id: int,
+    expires_at: str,
+    reminder_type: str,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    current = _timestamp(_as_utc(now or _now()))
+
+    def operation(connection: sqlite3.Connection):
+        cursor = connection.execute(
+            """
+            UPDATE private_subscription_reminders
+            SET status = 'sending', attempts = attempts + 1,
+                claimed_at = ?, updated_at = ?
+            WHERE user_id = ? AND expires_at = ? AND reminder_type = ?
+              AND status = 'pending' AND scheduled_at <= ?
+              AND (retry_at IS NULL OR retry_at <= ?)
+            """,
+            (
+                current,
+                current,
+                user_id,
+                expires_at,
+                reminder_type,
+                current,
+                current,
+            ),
+        )
+        if cursor.rowcount != 1:
+            return None
+        row = connection.execute(
+            """
+            SELECT * FROM private_subscription_reminders
+            WHERE user_id = ? AND expires_at = ? AND reminder_type = ?
+            """,
+            (user_id, expires_at, reminder_type),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def mark_subscription_reminder_sent(
+    user_id: int,
+    expires_at: str,
+    reminder_type: str,
+    now: datetime | None = None,
+) -> bool:
+    current = _timestamp(_as_utc(now or _now()))
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_subscription_reminders
+            SET status = 'sent', claimed_at = NULL, retry_at = NULL,
+                last_error = NULL, updated_at = ?
+            WHERE user_id = ? AND expires_at = ? AND reminder_type = ?
+              AND status = 'sending'
+            """,
+            (current, user_id, expires_at, reminder_type),
+        ).rowcount
+        == 1,
+    )
+
+
+async def defer_subscription_reminder(
+    user_id: int,
+    expires_at: str,
+    reminder_type: str,
+    retry_at: datetime,
+    error: str,
+) -> bool:
+    now = _timestamp()
+    retry_at_text = _timestamp(_as_utc(retry_at))
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_subscription_reminders
+            SET status = 'pending', claimed_at = NULL, retry_at = ?,
+                last_error = ?, updated_at = ?
+            WHERE user_id = ? AND expires_at = ? AND reminder_type = ?
+              AND status = 'sending'
+            """,
+            (
+                retry_at_text,
+                error[:1000],
+                now,
+                user_id,
+                expires_at,
+                reminder_type,
+            ),
+        ).rowcount
+        == 1,
+    )
+
+
+async def mark_subscription_reminder_failed(
+    user_id: int,
+    expires_at: str,
+    reminder_type: str,
+    error: str,
+) -> bool:
+    now = _timestamp()
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_subscription_reminders
+            SET status = 'failed', claimed_at = NULL, retry_at = NULL,
+                last_error = ?, updated_at = ?
+            WHERE user_id = ? AND expires_at = ? AND reminder_type = ?
+              AND status = 'sending'
+            """,
+            (
+                error[:1000],
+                now,
+                user_id,
+                expires_at,
+                reminder_type,
+            ),
+        ).rowcount
+        == 1,
+    )
+
+
+async def skip_subscription_reminder(
+    user_id: int,
+    expires_at: str,
+    reminder_type: str,
+    reason: str,
+) -> bool:
+    now = _timestamp()
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_subscription_reminders
+            SET status = 'skipped', claimed_at = NULL, retry_at = NULL,
+                last_error = ?, updated_at = ?
+            WHERE user_id = ? AND expires_at = ? AND reminder_type = ?
+              AND status = 'pending'
+            """,
+            (
+                reason[:1000],
+                now,
+                user_id,
+                expires_at,
+                reminder_type,
+            ),
+        ).rowcount
+        == 1,
+    )
+
+
+async def fail_unresolved_subscription_reminders() -> int:
+    """Suppress retries when a prior send's outcome is unknown after restart."""
+    now = _timestamp()
+
+    def operation(connection: sqlite3.Connection) -> int:
+        cursor = connection.execute(
+            """
+            UPDATE private_subscription_reminders
+            SET status = 'failed', claimed_at = NULL, retry_at = NULL,
+                last_error = 'Delivery outcome unknown after restart',
+                updated_at = ?
+            WHERE status = 'sending'
+            """,
+            (now,),
+        )
+        return cursor.rowcount
 
     return await asyncio.to_thread(_with_connection, operation)
 

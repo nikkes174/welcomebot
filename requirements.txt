@@ -1,3 +1,4 @@
 aiogram>=3.25.0,<4.0
 python-dotenv
 yookassa>=3,<4
+tzdata  # Provides ZoneInfo data on Windows and minimal runtime images.

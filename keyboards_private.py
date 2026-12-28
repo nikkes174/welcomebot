@@ -101,6 +101,20 @@ def access_link_keyboard(link: str, language: str) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
+def subscription_renewal_keyboard(language: str) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.add(
+        InlineKeyboardButton(
+            text="Продлить подписку"
+            if language == "ru"
+            else "Renew subscription",
+            callback_data="subscription:renew",
+            style="success",
+        )
+    )
+    return builder.as_markup()
+
+
 def retry_access_keyboard(language: str) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.add(

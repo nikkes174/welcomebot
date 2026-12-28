@@ -5,16 +5,45 @@ import json
 import logging
 import os
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
+from aiogram.types import InlineKeyboardMarkup
 
 from config import (
     PRIVATE_CHANNEL_ID,
     PROTOCOL_DB_PATH,
     SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS,
 )
+from keyboards_private import subscription_renewal_keyboard
 from service import private_storage
+
+
+MAX_SUBSCRIPTION_REMINDER_ATTEMPTS = 5
+SUBSCRIPTION_REMINDER_TEXT = {
+    "ru": {
+        "day_before": (
+            "Твоя подписка закончится завтра. Продли её, чтобы сохранить доступ."
+        ),
+        "last_day": (
+            "Сегодня последний день подписки. Продли её, чтобы сохранить доступ."
+        ),
+    },
+    "en": {
+        "day_before": (
+            "Your subscription ends tomorrow. Renew to keep your access."
+        ),
+        "last_day": (
+            "Today is the last day of your subscription. Renew to keep your access."
+        ),
+    },
+}
 
 
 class PrivateChannelUnavailable(RuntimeError):
@@ -313,9 +342,214 @@ class PrivateSubscriptionService:
                     expired += 1
         return expired
 
+    async def process_due_subscription_reminders(
+        self,
+        bot: Bot,
+        now: datetime | None = None,
+    ) -> int:
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        current = current.astimezone(timezone.utc)
+        jobs = await private_storage.get_due_subscription_reminders(current)
+        sent = 0
+
+        for job in jobs:
+            user_id = job["user_id"]
+            async with self._user_locks[user_id]:
+                subscription = await private_storage.get_subscription(user_id)
+                if (
+                    subscription is None
+                    or subscription["status"] != "active"
+                    or subscription["expires_at"] != job["expires_at"]
+                ):
+                    await private_storage.skip_subscription_reminder(
+                        user_id,
+                        job["expires_at"],
+                        job["reminder_type"],
+                        "Subscription changed before delivery",
+                    )
+                    continue
+
+                end_date = private_storage.subscription_end_date(
+                    job["expires_at"]
+                )
+                reminder_date = (
+                    end_date - timedelta(days=1)
+                    if job["reminder_type"] == "day_before"
+                    else end_date
+                )
+                current_date = current.astimezone(
+                    private_storage.MOSCOW_TZ
+                ).date()
+                if datetime.fromisoformat(
+                    job["created_at"]
+                ) > datetime.fromisoformat(job["scheduled_at"]):
+                    await private_storage.skip_subscription_reminder(
+                        user_id,
+                        job["expires_at"],
+                        job["reminder_type"],
+                        "Reminder was scheduled after its delivery time",
+                    )
+                    continue
+                if current_date > reminder_date:
+                    await private_storage.skip_subscription_reminder(
+                        user_id,
+                        job["expires_at"],
+                        job["reminder_type"],
+                        "Reminder date was missed",
+                    )
+                    continue
+                if current_date < reminder_date:
+                    continue
+
+                claimed = await private_storage.claim_subscription_reminder(
+                    user_id,
+                    job["expires_at"],
+                    job["reminder_type"],
+                    current,
+                )
+                if claimed is None:
+                    continue
+
+                language = await private_storage.get_user_language(user_id)
+                text = SUBSCRIPTION_REMINDER_TEXT.get(
+                    language,
+                    SUBSCRIPTION_REMINDER_TEXT["ru"],
+                )[job["reminder_type"]]
+                reply_markup: InlineKeyboardMarkup = (
+                    subscription_renewal_keyboard(language)
+                )
+                try:
+                    await bot.send_message(
+                        chat_id=user_id,
+                        text=text,
+                        reply_markup=reply_markup,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except TelegramRetryAfter as error:
+                    retry_after = max(1, int(error.retry_after))
+                    await self._defer_or_fail_subscription_reminder(
+                        claimed,
+                        current,
+                        error,
+                        retry_after,
+                    )
+                    continue
+                except TelegramServerError as error:
+                    retry_after = min(
+                        900,
+                        30 * (2 ** max(0, claimed["attempts"] - 1)),
+                    )
+                    await self._defer_or_fail_subscription_reminder(
+                        claimed,
+                        current,
+                        error,
+                        retry_after,
+                    )
+                    continue
+                except TelegramNetworkError as error:
+                    # The request may have reached Telegram even when its
+                    # response did not, so retrying could send a duplicate.
+                    await private_storage.mark_subscription_reminder_failed(
+                        user_id,
+                        job["expires_at"],
+                        job["reminder_type"],
+                        "Delivery outcome unknown: Telegram network error",
+                    )
+                    logging.warning(
+                        "Subscription reminder delivery outcome is unknown "
+                        "for user %s; retry suppressed",
+                        user_id,
+                        exc_info=error,
+                    )
+                    continue
+                except TelegramAPIError as error:
+                    await private_storage.mark_subscription_reminder_failed(
+                        user_id,
+                        job["expires_at"],
+                        job["reminder_type"],
+                        f"{type(error).__name__}: {error}",
+                    )
+                    logging.warning(
+                        "Telegram rejected subscription reminder for user %s "
+                        "(%s)",
+                        user_id,
+                        type(error).__name__,
+                    )
+                    continue
+                except Exception as error:
+                    await private_storage.mark_subscription_reminder_failed(
+                        user_id,
+                        job["expires_at"],
+                        job["reminder_type"],
+                        f"{type(error).__name__}: {error}",
+                    )
+                    logging.exception(
+                        "Could not send subscription reminder to user %s",
+                        user_id,
+                    )
+                    continue
+
+                persisted = await private_storage.mark_subscription_reminder_sent(
+                    user_id,
+                    job["expires_at"],
+                    job["reminder_type"],
+                    current,
+                )
+                if persisted:
+                    sent += 1
+                else:
+                    logging.error(
+                        "Sent subscription reminder for user %s but could not "
+                        "persist its delivery state",
+                        user_id,
+                    )
+
+        return sent
+
+    async def _defer_or_fail_subscription_reminder(
+        self,
+        claimed: dict,
+        now: datetime,
+        error: Exception,
+        retry_after_seconds: int,
+    ) -> None:
+        user_id = claimed["user_id"]
+        expires_at = claimed["expires_at"]
+        reminder_type = claimed["reminder_type"]
+        if claimed["attempts"] >= MAX_SUBSCRIPTION_REMINDER_ATTEMPTS:
+            await private_storage.mark_subscription_reminder_failed(
+                user_id,
+                expires_at,
+                reminder_type,
+                f"Retry limit reached: {type(error).__name__}",
+            )
+            logging.warning(
+                "Subscription reminder retry limit reached for user %s",
+                user_id,
+            )
+            return
+        await private_storage.defer_subscription_reminder(
+            user_id,
+            expires_at,
+            reminder_type,
+            now + timedelta(seconds=retry_after_seconds),
+            f"{type(error).__name__}: {error}",
+        )
+
     async def start(self, bot: Bot) -> None:
         if self._worker is not None and not self._worker.done():
             return
+        await private_storage.initialize_private_storage()
+        unresolved = await private_storage.fail_unresolved_subscription_reminders()
+        if unresolved:
+            logging.warning(
+                "Suppressed %s subscription reminder retry/retries after "
+                "restart because delivery outcomes were unknown",
+                unresolved,
+            )
         self._stop.clear()
         self._worker = asyncio.create_task(
             self._run_expiry_worker(bot),
@@ -328,6 +562,10 @@ class PrivateSubscriptionService:
                 await self.replay_pending_payments()
             except Exception:
                 logging.exception("Payment recovery cycle failed")
+            try:
+                await self.process_due_subscription_reminders(bot)
+            except Exception:
+                logging.exception("Subscription reminder cycle failed")
             try:
                 await self.expire_due_subscriptions(bot)
             except Exception:
