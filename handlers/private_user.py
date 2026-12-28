@@ -41,6 +41,7 @@ COPY = {
         "no_tariffs": "Пока нет доступных тарифов. Попробуй позже.",
         "unavailable": "Этот тариф сейчас недоступен. Обнови список тарифов.",
         "invoice_description": "Оплата доступа на {days} дн.",
+        "invoice_description_lifetime": "Оплата бессрочного доступа.",
         "payment_error": "Не удалось создать счёт. Попробуй позже.",
         "payment_support": (
             "По вопросам оплаты обратись в поддержку: {contact}"
@@ -50,6 +51,7 @@ COPY = {
         ),
         "checkout_error": "Счёт недействителен или уже неактуален.",
         "paid": "Оплата подтверждена. Доступ активирован до {date}.",
+        "paid_lifetime": "Оплата подтверждена. Бессрочный доступ активирован.",
         "paid_link_error": (
             "Оплата подтверждена, но ссылку не удалось подготовить. "
             "Нажми кнопку ниже, чтобы запросить её ещё раз."
@@ -80,6 +82,7 @@ COPY = {
         "no_tariffs": "There are no available plans right now. Please try later.",
         "unavailable": "This plan is no longer available. Refresh the plan list.",
         "invoice_description": "Pay for {days} days of access.",
+        "invoice_description_lifetime": "Pay for lifetime access.",
         "payment_error": "Could not create an invoice. Please try again later.",
         "payment_support": "For payment assistance, contact support: {contact}",
         "payment_support_unconfigured": (
@@ -87,6 +90,7 @@ COPY = {
         ),
         "checkout_error": "This invoice is invalid or no longer available.",
         "paid": "Payment confirmed. Your access is active until {date}.",
+        "paid_lifetime": "Payment confirmed. Lifetime access activated.",
         "paid_link_error": (
             "Payment confirmed, but the invite link could not be prepared. "
             "Press the button below to request it again."
@@ -148,10 +152,14 @@ async def _show_format(
     has_active_subscription = await private_storage.has_valid_subscription(
         user_id
     )
+    has_lifetime_subscription = await private_storage.has_lifetime_subscription(
+        user_id
+    )
     keyboard = tariff_keyboard(
         tariffs,
         language,
         has_active_subscription=has_active_subscription,
+        has_lifetime_subscription=has_lifetime_subscription,
     )
     photo_id = await private_storage.get_setting("welcome_photo_file_id")
     caption = _text(language, "format")
@@ -284,6 +292,14 @@ async def buy_tariff(callback: types.CallbackQuery) -> None:
     allowed, language = await _require_age(callback)
     if not allowed:
         return
+    if await private_storage.has_lifetime_subscription(callback.from_user.id):
+        await callback.answer()
+        await _show_format(
+            callback.message,
+            language,
+            callback.from_user.id,
+        )
+        return
     try:
         tariff_id = int((callback.data or "").rsplit(":", 1)[1])
         tariff = await private_storage.get_tariff(tariff_id)
@@ -306,12 +322,18 @@ async def buy_tariff(callback: types.CallbackQuery) -> None:
             else order["tariff_name_en"]
         )
         title = _truncate(tariff_name, 32)
+        description_key = (
+            "invoice_description_lifetime"
+            if order["is_lifetime"]
+            else "invoice_description"
+        )
+        description_values = (
+            {}
+            if order["is_lifetime"]
+            else {"days": order["duration_days"]}
+        )
         description = _truncate(
-            _text(
-                language,
-                "invoice_description",
-                days=order["duration_days"],
-            ),
+            _text(language, description_key, **description_values),
             255,
         )
         await callback.bot.send_invoice(
@@ -452,13 +474,22 @@ async def successful_payment(message: types.Message) -> None:
         await message.answer(_text(language, "no_active_access"))
         return
 
-    expires_at = datetime.fromisoformat(
-        result["subscription"]["expires_at"]
+    subscription = result["subscription"]
+    paid_text = (
+        _text(language, "paid_lifetime")
+        if subscription["is_lifetime"]
+        else _text(
+            language,
+            "paid",
+            date=private_storage.format_moscow_datetime(
+                subscription["expires_at"],
+                language=language,
+            ),
+        )
     )
-    expires_text = private_storage.subscription_end_date(expires_at).isoformat()
     if result.get("invite_link"):
         await message.answer(
-            _text(language, "paid", date=expires_text),
+            paid_text,
             reply_markup=access_link_keyboard(
                 result["invite_link"],
                 language,

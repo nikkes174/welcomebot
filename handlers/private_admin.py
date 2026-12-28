@@ -24,7 +24,7 @@ EDITABLE_FIELDS = {
     "name_ru": "Название на русском",
     "name_en": "Название на английском",
     "price_stars": "Стоимость в Telegram Stars",
-    "duration_days": "Продолжительность доступа в днях",
+    "term": "Тип и длительность доступа",
     "sort_order": "Порядок отображения",
 }
 STATUS_NAMES = {
@@ -38,6 +38,20 @@ PAYMENT_STATUS_NAMES = {
     "failed": "Не прошёл",
 }
 ADMIN_LIST_PAGE_SIZE = 20
+
+
+def _parse_tariff_term(value: str) -> tuple[int | None, bool] | None:
+    normalized = value.strip().casefold()
+    if normalized in {"бессрочно", "lifetime", "forever"}:
+        return None, True
+    for days in (30, 90):
+        if normalized in {
+            str(days),
+            f"{days} дней",
+            f"{days} days",
+        }:
+            return days, False
+    return None
 
 
 def is_admin_private(event) -> bool:
@@ -75,11 +89,16 @@ async def _show_tariff(message: types.Message, tariff_id: int) -> None:
         await message.answer("Тариф не найден.")
         return
     status = "Включён" if tariff["is_active"] else "Отключён"
+    duration = (
+        "Бессрочно"
+        if tariff["is_lifetime"]
+        else f"{tariff['duration_days']} дн."
+    )
     await message.answer(
         f"<b>{escape(tariff['name_ru'])}</b>\n"
         f"Название EN: {escape(tariff['name_en'])}\n"
         f"Стоимость: {tariff['price_stars']} ⭐\n"
-        f"Доступ: {tariff['duration_days']} дн.\n"
+        f"Доступ: {duration}\n"
         f"Порядок: {tariff['sort_order']}\n"
         f"Статус: {status}",
         parse_mode="HTML",
@@ -148,7 +167,7 @@ async def add_tariff_start(
         "1. Название на русском\n"
         "2. Название на английском\n"
         "3. Стоимость в Stars (целое число)\n"
-        "4. Длительность доступа в днях\n\n"
+        "4. 30 дней, 90 дней или «Бессрочно»\n\n"
         "Новый тариф будет включён и добавлен в конец списка. "
         "Для отмены отправь /cancel."
     )
@@ -166,28 +185,33 @@ async def add_tariff_receive(
     if len(values) != 4:
         await message.answer(
             "Нужно отправить ровно четыре строки: RU, EN, цена Stars, "
-            "длительность в днях."
+            "срок (30, 90 или «Бессрочно»)."
         )
         return
     try:
         price = int(values[2].strip())
-        days = int(values[3].strip())
     except ValueError:
+        await message.answer("Стоимость должна быть целым числом.")
+        return
+    term = _parse_tariff_term(values[3])
+    if term is None:
         await message.answer(
-            "Стоимость и длительность должны быть целыми числами."
+            "Срок должен быть 30, 90 дней или «Бессрочно»."
         )
         return
+    days, is_lifetime = term
     try:
         tariff = await private_storage.create_tariff(
             values[0],
             values[1],
             price,
             days,
+            is_lifetime=is_lifetime,
         )
     except (ValueError, OverflowError) as error:
         await message.answer(
             f"Не удалось создать тариф: {escape(str(error))}\n"
-            "Проверь названия, стоимость и длительность."
+            "Проверь названия и стоимость."
         )
         return
     await state.clear()
@@ -237,9 +261,13 @@ async def edit_tariff_start(
     await state.set_state(PrivateAdminState.waiting_for_tariff_field)
     await state.update_data(tariff_id=tariff_id, field=field)
     await callback.answer()
+    prompt = (
+        "Отправь 30, 90 или «Бессрочно»."
+        if field == "term"
+        else f"Отправь новое значение для поля «{EDITABLE_FIELDS[field]}»."
+    )
     await callback.message.answer(
-        f"Отправь новое значение для поля «{EDITABLE_FIELDS[field]}».\n"
-        "Для отмены отправь /cancel."
+        f"{prompt}\nДля отмены отправь /cancel."
     )
 
 
@@ -259,20 +287,43 @@ async def edit_tariff_receive(
         await message.answer("Сессия изменения устарела. Открой тариф заново.")
         return
     raw_value = (message.text or "").strip()
-    if field in {"price_stars", "duration_days", "sort_order"}:
-        try:
-            value = int(raw_value)
-        except ValueError:
-            await message.answer("Для этого поля нужно отправить целое число.")
-            return
-    else:
-        value = raw_value
     try:
-        changed = await private_storage.update_tariff(
-            tariff_id,
-            field,
-            value,
-        )
+        if field == "term":
+            term = _parse_tariff_term(raw_value)
+            if term is None:
+                await message.answer(
+                    "Срок должен быть 30, 90 дней или «Бессрочно»."
+                )
+                return
+            days, is_lifetime = term
+            if is_lifetime:
+                changed = await private_storage.update_tariff_term(
+                    tariff_id,
+                    None,
+                    is_lifetime=True,
+                )
+            else:
+                changed = await private_storage.update_tariff_term(
+                    tariff_id,
+                    days,
+                    is_lifetime=False,
+                )
+        else:
+            if field in {"price_stars", "sort_order"}:
+                try:
+                    value = int(raw_value)
+                except ValueError:
+                    await message.answer(
+                        "Для этого поля нужно отправить целое число."
+                    )
+                    return
+            else:
+                value = raw_value
+            changed = await private_storage.update_tariff(
+                tariff_id,
+                field,
+                value,
+            )
     except (ValueError, OverflowError) as error:
         await message.answer(
             f"Некорректное значение: {escape(str(error))}. Отправь другое."
@@ -491,13 +542,26 @@ async def subscriptions_list(callback: types.CallbackQuery) -> None:
     rows = rows[:ADMIN_LIST_PAGE_SIZE]
     blocks = []
     for row in rows:
+        paid_at = (
+            private_storage.format_moscow_datetime(row["paid_at"])
+            if row["paid_at"]
+            else "неизвестно"
+        )
+        access = (
+            "Доступ: Бессрочно"
+            if row["is_lifetime"]
+            else (
+                "Доступ до: "
+                f"{private_storage.format_moscow_datetime(row['expires_at'])}"
+            )
+        )
         blocks.append(
             "\n".join(
                 (
                     _person_label(row),
                     f"Тариф: {row['tariff_name_ru']}",
-                    f"Оплачен: {row['paid_at']}",
-                    f"Доступ до: {row['expires_at']}",
+                    f"Оплачен: {paid_at}",
+                    access,
                     f"Статус: {STATUS_NAMES.get(row['status'], row['status'])}",
                 )
             )
@@ -543,14 +607,23 @@ async def payment_history(callback: types.CallbackQuery) -> None:
     rows = rows[:ADMIN_LIST_PAGE_SIZE]
     blocks = []
     for row in rows:
-        paid_at = row["paid_at"] or "не оплачен"
+        paid_at = (
+            private_storage.format_moscow_datetime(row["paid_at"])
+            if row["paid_at"]
+            else "не оплачен"
+        )
+        duration = (
+            "Бессрочно"
+            if row["is_lifetime"]
+            else f"{row['duration_days']} дн."
+        )
         blocks.append(
             "\n".join(
                 (
                     _person_label(row),
                     f"Тариф: {row['tariff_name_ru']}",
                     f"Стоимость: {row['amount_stars']} ⭐",
-                    f"Длительность: {row['duration_days']} дн.",
+                    f"Длительность: {duration}",
                     (
                         "Статус: "
                         f"{PAYMENT_STATUS_NAMES.get(row['status'], row['status'])}"

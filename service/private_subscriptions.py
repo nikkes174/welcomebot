@@ -238,10 +238,21 @@ class PrivateSubscriptionService:
             if not result["accepted"]:
                 return result
             subscription = result["subscription"]
-            expires_at = datetime.fromisoformat(subscription["expires_at"])
+            is_lifetime = bool(subscription["is_lifetime"])
+            expires_at = (
+                datetime.fromisoformat(subscription["expires_at"])
+                if subscription["expires_at"] is not None
+                else None
+            )
             if (
                 subscription["status"] != "active"
-                or expires_at <= datetime.now(timezone.utc)
+                or (
+                    not is_lifetime
+                    and (
+                        expires_at is None
+                        or expires_at <= datetime.now(timezone.utc)
+                    )
+                )
             ):
                 result["access_active"] = False
                 result["invite_link"] = None
@@ -282,7 +293,7 @@ class PrivateSubscriptionService:
         self,
         bot: Bot,
         user_id: int,
-        expires_at: str,
+        expires_at: str | None,
     ) -> str:
         if PRIVATE_CHANNEL_ID is None:
             raise PrivateChannelNotConfigured(
@@ -293,11 +304,13 @@ class PrivateSubscriptionService:
             user_id=user_id,
             only_if_banned=True,
         )
-        invite = await bot.create_chat_invite_link(
-            chat_id=PRIVATE_CHANNEL_ID,
-            expire_date=datetime.fromisoformat(expires_at),
-            creates_join_request=True,
-        )
+        invite_options = {
+            "chat_id": PRIVATE_CHANNEL_ID,
+            "creates_join_request": True,
+        }
+        if expires_at is not None:
+            invite_options["expire_date"] = datetime.fromisoformat(expires_at)
+        invite = await bot.create_chat_invite_link(**invite_options)
         return invite.invite_link
 
     async def expire_due_subscriptions(self, bot: Bot) -> int:
@@ -358,10 +371,34 @@ class PrivateSubscriptionService:
             user_id = job["user_id"]
             async with self._user_locks[user_id]:
                 subscription = await private_storage.get_subscription(user_id)
+                expires_at = (
+                    datetime.fromisoformat(subscription["expires_at"])
+                    if subscription is not None
+                    and subscription["expires_at"] is not None
+                    else None
+                )
+                on_expiry_day = (
+                    expires_at is not None
+                    and current.astimezone(private_storage.MOSCOW_TZ).date()
+                    == expires_at.astimezone(
+                        private_storage.MOSCOW_TZ
+                    ).date()
+                )
+                last_day_reminder = job["reminder_type"] == "last_day"
+                allow_after_expiry = last_day_reminder and on_expiry_day
                 if (
                     subscription is None
-                    or subscription["status"] != "active"
+                    or (
+                        subscription["status"] != "active"
+                        and not (
+                            subscription["status"] == "expired"
+                            and allow_after_expiry
+                        )
+                    )
+                    or subscription["is_lifetime"]
+                    or expires_at is None
                     or subscription["expires_at"] != job["expires_at"]
+                    or (expires_at <= current and not allow_after_expiry)
                 ):
                     await private_storage.skip_subscription_reminder(
                         user_id,
@@ -371,17 +408,6 @@ class PrivateSubscriptionService:
                     )
                     continue
 
-                end_date = private_storage.subscription_end_date(
-                    job["expires_at"]
-                )
-                reminder_date = (
-                    end_date - timedelta(days=1)
-                    if job["reminder_type"] == "day_before"
-                    else end_date
-                )
-                current_date = current.astimezone(
-                    private_storage.MOSCOW_TZ
-                ).date()
                 if datetime.fromisoformat(
                     job["created_at"]
                 ) > datetime.fromisoformat(job["scheduled_at"]):
@@ -392,15 +418,29 @@ class PrivateSubscriptionService:
                         "Reminder was scheduled after its delivery time",
                     )
                     continue
-                if current_date > reminder_date:
+                scheduled_at = datetime.fromisoformat(job["scheduled_at"])
+                delivery_grace = timedelta(
+                    seconds=max(1, self.interval_seconds * 2)
+                )
+                if (
+                    job["attempts"] == 0
+                    and current > scheduled_at + delivery_grace
+                ):
                     await private_storage.skip_subscription_reminder(
                         user_id,
                         job["expires_at"],
                         job["reminder_type"],
-                        "Reminder date was missed",
+                        "Reminder delivery time was missed",
                     )
                     continue
-                if current_date < reminder_date:
+                first_reminder_at = (
+                    datetime.fromisoformat(job["expires_at"])
+                    - timedelta(hours=24)
+                )
+                if (
+                    job["reminder_type"] == "last_day"
+                    and first_reminder_at > current
+                ):
                     continue
 
                 claimed = await private_storage.claim_subscription_reminder(

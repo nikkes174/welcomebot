@@ -16,6 +16,8 @@ MAX_ACCESS_DAYS = 36_500
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 SUBSCRIPTION_EXPIRY_MIGRATION_KEY = "calendar_expiry_version"
 SUBSCRIPTION_EXPIRY_MIGRATION_VERSION = "1"
+LIFETIME_SCHEMA_MIGRATION_KEY = "private_lifetime_schema_version"
+LIFETIME_SCHEMA_MIGRATION_VERSION = "1"
 TARIFF_EDITABLE_FIELDS = frozenset(
     {"name_ru", "name_en", "price_stars", "duration_days", "sort_order"}
 )
@@ -54,22 +56,35 @@ def subscription_end_date(expires_at: str | datetime) -> date:
     return deadline.astimezone(MOSCOW_TZ).date() - timedelta(days=1)
 
 
+def format_moscow_datetime(
+    value: str | datetime,
+    *,
+    language: str = "ru",
+) -> str:
+    deadline = (
+        _parse_timestamp(value)
+        if isinstance(value, str)
+        else _as_utc(value)
+    ).astimezone(MOSCOW_TZ)
+    date_time = deadline.strftime("%d.%m.%Y %H:%M")
+    if language == "en":
+        return f"{date_time.replace(' ', ' at ', 1)} (MSK)"
+    return f"{date_time.replace(' ', ' в ', 1)} (МСК)"
+
+
 def _subscription_reminder_schedule(
     expires_at: str,
 ) -> tuple[tuple[str, datetime], ...]:
-    end_date = subscription_end_date(expires_at)
+    deadline = _parse_timestamp(expires_at)
+    expiry_local = deadline.astimezone(MOSCOW_TZ)
     return (
         (
             "day_before",
-            datetime.combine(
-                end_date - timedelta(days=1),
-                time(hour=12),
-                MOSCOW_TZ,
-            ),
+            deadline - timedelta(hours=24),
         ),
         (
             "last_day",
-            datetime.combine(end_date, time(hour=12), MOSCOW_TZ),
+            datetime.combine(expiry_local.date(), time(hour=9), MOSCOW_TZ),
         ),
     )
 
@@ -91,7 +106,16 @@ def _schedule_subscription_reminders(
                 attempts, created_at, updated_at
             )
             VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
-            ON CONFLICT(user_id, expires_at, reminder_type) DO NOTHING
+            ON CONFLICT(user_id, expires_at, reminder_type) DO UPDATE SET
+                scheduled_at = excluded.scheduled_at,
+                retry_at = CASE
+                    WHEN private_subscription_reminders.scheduled_at
+                         <> excluded.scheduled_at
+                    THEN NULL
+                    ELSE private_subscription_reminders.retry_at
+                END,
+                updated_at = excluded.updated_at
+            WHERE private_subscription_reminders.status = 'pending'
             """,
             (
                 user_id,
@@ -102,6 +126,175 @@ def _schedule_subscription_reminders(
                 now,
             ),
         )
+
+
+def _migrate_lifetime_schema(connection: sqlite3.Connection) -> None:
+    migration = connection.execute(
+        """
+        SELECT setting_value FROM private_settings WHERE setting_key = ?
+        """,
+        (LIFETIME_SCHEMA_MIGRATION_KEY,),
+    ).fetchone()
+    if (
+        migration is not None
+        and migration["setting_value"] == LIFETIME_SCHEMA_MIGRATION_VERSION
+    ):
+        return
+
+    connection.execute(
+        """
+        CREATE TABLE private_tariffs_lifetime_new (
+            tariff_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name_ru TEXT NOT NULL,
+            name_en TEXT NOT NULL,
+            price_stars INTEGER NOT NULL CHECK (price_stars > 0),
+            duration_days INTEGER,
+            is_lifetime INTEGER NOT NULL DEFAULT 0
+                CHECK (is_lifetime IN (0, 1)),
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            is_active INTEGER NOT NULL DEFAULT 1
+                CHECK (is_active IN (0, 1)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK (
+                (is_lifetime = 1 AND duration_days IS NULL)
+                OR (is_lifetime = 0 AND duration_days > 0)
+            )
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO private_tariffs_lifetime_new (
+            tariff_id, name_ru, name_en, price_stars, duration_days,
+            is_lifetime, sort_order, is_active, created_at, updated_at
+        )
+        SELECT tariff_id, name_ru, name_en, price_stars, duration_days,
+               0, sort_order, is_active, created_at, updated_at
+        FROM private_tariffs
+        """
+    )
+    connection.execute("DROP TABLE private_tariffs")
+    connection.execute(
+        """
+        ALTER TABLE private_tariffs_lifetime_new RENAME TO private_tariffs
+        """
+    )
+
+    connection.execute(
+        """
+        CREATE TABLE private_orders_lifetime_new (
+            order_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            tariff_id INTEGER NOT NULL,
+            tariff_name_ru TEXT NOT NULL,
+            tariff_name_en TEXT NOT NULL,
+            amount_stars INTEGER NOT NULL CHECK (amount_stars > 0),
+            duration_days INTEGER,
+            is_lifetime INTEGER NOT NULL DEFAULT 0
+                CHECK (is_lifetime IN (0, 1)),
+            currency TEXT NOT NULL DEFAULT 'XTR',
+            status TEXT NOT NULL,
+            payment_charge_id TEXT UNIQUE,
+            created_at TEXT NOT NULL,
+            paid_at TEXT,
+            CHECK (
+                (is_lifetime = 1 AND duration_days IS NULL)
+                OR (is_lifetime = 0 AND duration_days > 0)
+            )
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO private_orders_lifetime_new (
+            order_id, user_id, tariff_id, tariff_name_ru, tariff_name_en,
+            amount_stars, duration_days, is_lifetime, currency, status,
+            payment_charge_id, created_at, paid_at
+        )
+        SELECT order_id, user_id, tariff_id, tariff_name_ru, tariff_name_en,
+               amount_stars, duration_days, 0, currency, status,
+               payment_charge_id, created_at, paid_at
+        FROM private_orders
+        """
+    )
+    connection.execute("DROP TABLE private_orders")
+    connection.execute(
+        """
+        ALTER TABLE private_orders_lifetime_new RENAME TO private_orders
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX ix_private_orders_created
+        ON private_orders(created_at DESC)
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX ix_private_orders_user_status
+        ON private_orders(user_id, status)
+        """
+    )
+
+    connection.execute(
+        """
+        CREATE TABLE private_subscriptions_lifetime_new (
+            user_id INTEGER PRIMARY KEY,
+            tariff_id INTEGER NOT NULL,
+            tariff_name_ru TEXT NOT NULL,
+            tariff_name_en TEXT NOT NULL,
+            last_order_id TEXT NOT NULL,
+            paid_at TEXT NOT NULL,
+            expires_at TEXT,
+            is_lifetime INTEGER NOT NULL DEFAULT 0
+                CHECK (is_lifetime IN (0, 1)),
+            status TEXT NOT NULL,
+            CHECK (
+                (is_lifetime = 1 AND expires_at IS NULL)
+                OR (is_lifetime = 0 AND expires_at IS NOT NULL)
+            )
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO private_subscriptions_lifetime_new (
+            user_id, tariff_id, tariff_name_ru, tariff_name_en, last_order_id,
+            paid_at, expires_at, is_lifetime, status
+        )
+        SELECT user_id, tariff_id, tariff_name_ru, tariff_name_en, last_order_id,
+               paid_at, expires_at, 0, status
+        FROM private_subscriptions
+        """
+    )
+    connection.execute("DROP TABLE private_subscriptions")
+    connection.execute(
+        """
+        ALTER TABLE private_subscriptions_lifetime_new
+        RENAME TO private_subscriptions
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX ix_private_subscriptions_expiry
+        ON private_subscriptions(status, expires_at)
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO private_settings (setting_key, setting_value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(setting_key) DO UPDATE SET
+            setting_value = excluded.setting_value,
+            updated_at = excluded.updated_at
+        """,
+        (
+            LIFETIME_SCHEMA_MIGRATION_KEY,
+            LIFETIME_SCHEMA_MIGRATION_VERSION,
+            _timestamp(),
+        ),
+    )
 
 
 def _database_path() -> str:
@@ -125,6 +318,14 @@ def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def _with_lifetime_flag(
+    row: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if row is not None and "is_lifetime" in row:
+        row["is_lifetime"] = bool(row["is_lifetime"])
+    return row
+
+
 async def initialize_private_storage() -> None:
     def operation(connection: sqlite3.Connection) -> None:
         connection.executescript(
@@ -146,12 +347,18 @@ async def initialize_private_storage() -> None:
                 name_ru TEXT NOT NULL,
                 name_en TEXT NOT NULL,
                 price_stars INTEGER NOT NULL CHECK (price_stars > 0),
-                duration_days INTEGER NOT NULL CHECK (duration_days > 0),
+                duration_days INTEGER,
+                is_lifetime INTEGER NOT NULL DEFAULT 0
+                    CHECK (is_lifetime IN (0, 1)),
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 is_active INTEGER NOT NULL DEFAULT 1
                     CHECK (is_active IN (0, 1)),
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                CHECK (
+                    (is_lifetime = 1 AND duration_days IS NULL)
+                    OR (is_lifetime = 0 AND duration_days > 0)
+                )
             );
 
             CREATE TABLE IF NOT EXISTS private_orders (
@@ -161,12 +368,18 @@ async def initialize_private_storage() -> None:
                 tariff_name_ru TEXT NOT NULL,
                 tariff_name_en TEXT NOT NULL,
                 amount_stars INTEGER NOT NULL CHECK (amount_stars > 0),
-                duration_days INTEGER NOT NULL CHECK (duration_days > 0),
+                duration_days INTEGER,
+                is_lifetime INTEGER NOT NULL DEFAULT 0
+                    CHECK (is_lifetime IN (0, 1)),
                 currency TEXT NOT NULL DEFAULT 'XTR',
                 status TEXT NOT NULL,
                 payment_charge_id TEXT UNIQUE,
                 created_at TEXT NOT NULL,
-                paid_at TEXT
+                paid_at TEXT,
+                CHECK (
+                    (is_lifetime = 1 AND duration_days IS NULL)
+                    OR (is_lifetime = 0 AND duration_days > 0)
+                )
             );
             CREATE INDEX IF NOT EXISTS ix_private_orders_created
             ON private_orders(created_at DESC);
@@ -180,8 +393,14 @@ async def initialize_private_storage() -> None:
                 tariff_name_en TEXT NOT NULL,
                 last_order_id TEXT NOT NULL,
                 paid_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                status TEXT NOT NULL
+                expires_at TEXT,
+                is_lifetime INTEGER NOT NULL DEFAULT 0
+                    CHECK (is_lifetime IN (0, 1)),
+                status TEXT NOT NULL,
+                CHECK (
+                    (is_lifetime = 1 AND expires_at IS NULL)
+                    OR (is_lifetime = 0 AND expires_at IS NOT NULL)
+                )
             );
             CREATE INDEX IF NOT EXISTS ix_private_subscriptions_expiry
             ON private_subscriptions(status, expires_at);
@@ -230,6 +449,7 @@ async def initialize_private_storage() -> None:
 
         connection.execute("BEGIN IMMEDIATE")
         try:
+            _migrate_lifetime_schema(connection)
             migration = connection.execute(
                 """
                 SELECT setting_value FROM private_settings
@@ -245,7 +465,7 @@ async def initialize_private_storage() -> None:
                 rows = connection.execute(
                     """
                     SELECT user_id, expires_at FROM private_subscriptions
-                    WHERE status = 'active'
+                    WHERE status = 'active' AND is_lifetime = 0
                     """
                 ).fetchall()
                 for row in rows:
@@ -287,7 +507,8 @@ async def initialize_private_storage() -> None:
             active_subscriptions = connection.execute(
                 """
                 SELECT user_id, expires_at FROM private_subscriptions
-                WHERE status = 'active'
+                WHERE status = 'active' AND is_lifetime = 0
+                  AND expires_at IS NOT NULL
                 """
             ).fetchall()
             for subscription in active_subscriptions:
@@ -415,13 +636,15 @@ async def create_tariff(
     name_ru: str,
     name_en: str,
     price_stars: int,
-    duration_days: int,
+    duration_days: int | None,
     sort_order: int | None = None,
+    *,
+    is_lifetime: bool = False,
 ) -> dict[str, Any]:
     name_ru = _validate_name(name_ru, "на русском")
     name_en = _validate_name(name_en, "на английском")
     _validate_price(price_stars)
-    _validate_duration(duration_days)
+    _validate_subscription_term(duration_days, is_lifetime)
     if sort_order is not None and type(sort_order) is not int:
         raise ValueError("Sort order must be an integer")
     now = _timestamp()
@@ -437,12 +660,21 @@ async def create_tariff(
         cursor = connection.execute(
             """
             INSERT INTO private_tariffs (
-                name_ru, name_en, price_stars, duration_days, sort_order,
-                is_active, created_at, updated_at
+                name_ru, name_en, price_stars, duration_days, is_lifetime,
+                sort_order, is_active, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
-            (name_ru, name_en, price_stars, duration_days, order, now, now),
+            (
+                name_ru,
+                name_en,
+                price_stars,
+                duration_days,
+                int(is_lifetime),
+                order,
+                now,
+                now,
+            ),
         )
         return _row_dict(
             connection.execute(
@@ -451,7 +683,11 @@ async def create_tariff(
             ).fetchone()
         )
 
-    return await asyncio.to_thread(_with_connection, operation)
+    result = await asyncio.to_thread(_with_connection, operation)
+    if result is not None:
+        result["is_active"] = bool(result["is_active"])
+        result["is_lifetime"] = bool(result["is_lifetime"])
+    return result
 
 
 def _validate_name(value: str, label: str) -> str:
@@ -479,6 +715,19 @@ def _validate_duration(value: int) -> None:
             "Длительность доступа должна быть целым числом от 1 до "
             f"{MAX_ACCESS_DAYS} дней."
         )
+
+
+def _validate_subscription_term(
+    duration_days: int | None,
+    is_lifetime: bool,
+) -> None:
+    if type(is_lifetime) is not bool:
+        raise ValueError("Тип подписки должен быть finite или lifetime")
+    if is_lifetime:
+        if duration_days is not None:
+            raise ValueError("Бессрочный тариф не должен иметь срок в днях")
+        return
+    _validate_duration(duration_days)
 
 
 def _validate_field(field: str, value: Any) -> Any:
@@ -510,6 +759,7 @@ async def get_tariff(tariff_id: int) -> dict[str, Any] | None:
     )
     if result is not None:
         result["is_active"] = bool(result["is_active"])
+        result["is_lifetime"] = bool(result["is_lifetime"])
     return result
 
 
@@ -525,6 +775,7 @@ async def list_tariffs(*, active_only: bool = False) -> list[dict[str, Any]]:
         result = [dict(row) for row in rows]
         for item in result:
             item["is_active"] = bool(item["is_active"])
+            item["is_lifetime"] = bool(item["is_lifetime"])
         return result
 
     return await asyncio.to_thread(_with_connection, operation)
@@ -539,6 +790,16 @@ async def update_tariff(
     now = _timestamp()
 
     def operation(connection: sqlite3.Connection) -> bool:
+        if field == "duration_days":
+            cursor = connection.execute(
+                """
+                UPDATE private_tariffs
+                SET duration_days = ?, is_lifetime = 0, updated_at = ?
+                WHERE tariff_id = ?
+                """,
+                (value, now, tariff_id),
+            )
+            return cursor.rowcount == 1
         cursor = connection.execute(
             f"""
             UPDATE private_tariffs
@@ -680,14 +941,27 @@ async def create_star_order(
             ).fetchone()
             if tariff is None:
                 raise LookupError("Tariff is unavailable")
+            subscription = connection.execute(
+                """
+                SELECT is_lifetime, status FROM private_subscriptions
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+            if (
+                subscription is not None
+                and subscription["status"] == "active"
+                and subscription["is_lifetime"]
+            ):
+                raise PermissionError("Lifetime access is already active")
             connection.execute(
                 """
                 INSERT INTO private_orders (
                     order_id, user_id, tariff_id, tariff_name_ru,
-                    tariff_name_en, amount_stars, duration_days, currency,
-                    status, created_at
+                    tariff_name_en, amount_stars, duration_days, is_lifetime,
+                    currency, status, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'XTR', 'pending', ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'XTR', 'pending', ?)
                 """,
                 (
                     order_id,
@@ -697,6 +971,7 @@ async def create_star_order(
                     tariff["name_en"],
                     tariff["price_stars"],
                     tariff["duration_days"],
+                    tariff["is_lifetime"],
                     now,
                 ),
             )
@@ -710,11 +985,13 @@ async def create_star_order(
             connection.rollback()
             raise
 
-    return await asyncio.to_thread(_with_connection, operation)
+    return _with_lifetime_flag(
+        await asyncio.to_thread(_with_connection, operation)
+    )
 
 
 async def get_star_order(order_id: str) -> dict[str, Any] | None:
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         _with_connection,
         lambda connection: _row_dict(
             connection.execute(
@@ -723,6 +1000,9 @@ async def get_star_order(order_id: str) -> dict[str, Any] | None:
             ).fetchone()
         ),
     )
+    if result is not None:
+        result["is_lifetime"] = bool(result["is_lifetime"])
+    return result
 
 
 async def validate_pre_checkout(
@@ -845,18 +1125,26 @@ async def settle_star_payment(
                 (user_id,),
             ).fetchone()
             now_utc = _as_utc(now)
-            base_date = now_utc.astimezone(MOSCOW_TZ).date()
-            if existing and existing["status"] == "active":
-                current_expiry = _parse_timestamp(existing["expires_at"])
-                if current_expiry > now_utc:
-                    base_date = current_expiry.astimezone(MOSCOW_TZ).date()
-            expires_at = datetime.combine(
-                base_date + timedelta(days=order["duration_days"]),
-                time.min,
-                MOSCOW_TZ,
+            existing_is_lifetime = bool(
+                existing
+                and existing["status"] == "active"
+                and existing["is_lifetime"]
             )
-            expires_at_utc = expires_at.astimezone(timezone.utc)
-            expires_at_text = _timestamp(expires_at_utc)
+            order_is_lifetime = bool(order["is_lifetime"])
+            preserve_lifetime = existing_is_lifetime and not order_is_lifetime
+            if preserve_lifetime:
+                expires_at_text = None
+            elif order_is_lifetime:
+                expires_at_text = None
+            else:
+                base = now_utc
+                if existing and existing["status"] == "active":
+                    current_expiry = _parse_timestamp(existing["expires_at"])
+                    if current_expiry > now_utc:
+                        base = current_expiry
+                expires_at_text = _timestamp(
+                    base + timedelta(days=order["duration_days"])
+                )
 
             connection.execute(
                 """
@@ -866,48 +1154,52 @@ async def settle_star_payment(
                 """,
                 (paid_at_text, payment_charge_id, order_id),
             )
-            connection.execute(
-                """
-                INSERT INTO private_subscriptions (
-                    user_id, tariff_id, tariff_name_ru, tariff_name_en,
-                    last_order_id, paid_at, expires_at, status
+            if not preserve_lifetime:
+                connection.execute(
+                    """
+                    INSERT INTO private_subscriptions (
+                        user_id, tariff_id, tariff_name_ru, tariff_name_en,
+                        last_order_id, paid_at, expires_at, is_lifetime, status
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        tariff_id = excluded.tariff_id,
+                        tariff_name_ru = excluded.tariff_name_ru,
+                        tariff_name_en = excluded.tariff_name_en,
+                        last_order_id = excluded.last_order_id,
+                        paid_at = excluded.paid_at,
+                        expires_at = excluded.expires_at,
+                        is_lifetime = excluded.is_lifetime,
+                        status = 'active'
+                    """,
+                    (
+                        user_id,
+                        order["tariff_id"],
+                        order["tariff_name_ru"],
+                        order["tariff_name_en"],
+                        order_id,
+                        paid_at_text,
+                        expires_at_text,
+                        int(order_is_lifetime),
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
-                ON CONFLICT(user_id) DO UPDATE SET
-                    tariff_id = excluded.tariff_id,
-                    tariff_name_ru = excluded.tariff_name_ru,
-                    tariff_name_en = excluded.tariff_name_en,
-                    last_order_id = excluded.last_order_id,
-                    paid_at = excluded.paid_at,
-                    expires_at = excluded.expires_at,
-                    status = 'active'
-                """,
-                (
-                    user_id,
-                    order["tariff_id"],
-                    order["tariff_name_ru"],
-                    order["tariff_name_en"],
-                    order_id,
-                    paid_at_text,
-                    expires_at_text,
-                ),
-            )
-            connection.execute(
-                """
-                UPDATE private_subscription_reminders
-                SET status = 'canceled', claimed_at = NULL, retry_at = NULL,
-                    updated_at = ?
-                WHERE user_id = ? AND expires_at <> ?
-                  AND status IN ('pending', 'sending')
-                """,
-                (paid_at_text, user_id, expires_at_text),
-            )
-            _schedule_subscription_reminders(
-                connection,
-                user_id,
-                expires_at_text,
-                paid_at_text,
-            )
+                connection.execute(
+                    """
+                    UPDATE private_subscription_reminders
+                    SET status = 'canceled', claimed_at = NULL, retry_at = NULL,
+                        updated_at = ?
+                    WHERE user_id = ? AND expires_at IS NOT ?
+                      AND status IN ('pending', 'sending')
+                    """,
+                    (paid_at_text, user_id, expires_at_text),
+                )
+                if not order_is_lifetime:
+                    _schedule_subscription_reminders(
+                        connection,
+                        user_id,
+                        expires_at_text,
+                        paid_at_text,
+                    )
             stored_order = connection.execute(
                 "SELECT * FROM private_orders WHERE order_id = ?",
                 (order_id,),
@@ -930,11 +1222,14 @@ async def settle_star_payment(
             connection.rollback()
             raise
 
-    return await asyncio.to_thread(_with_connection, operation)
+    result = await asyncio.to_thread(_with_connection, operation)
+    for key in ("order", "subscription"):
+        _with_lifetime_flag(result.get(key))
+    return result
 
 
 async def get_subscription(user_id: int) -> dict[str, Any] | None:
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         _with_connection,
         lambda connection: _row_dict(
             connection.execute(
@@ -943,6 +1238,28 @@ async def get_subscription(user_id: int) -> dict[str, Any] | None:
             ).fetchone()
         ),
     )
+    if result is not None:
+        result["is_lifetime"] = bool(result["is_lifetime"])
+    return result
+
+
+async def has_lifetime_subscription(user_id: int) -> bool:
+    def operation(connection: sqlite3.Connection) -> bool:
+        row = connection.execute(
+            """
+            SELECT 1
+            FROM private_users u
+            JOIN private_subscriptions s ON s.user_id = u.user_id
+            WHERE u.user_id = ?
+              AND u.age_confirmed_at IS NOT NULL
+              AND s.status = 'active'
+              AND s.is_lifetime = 1
+            """,
+            (user_id,),
+        ).fetchone()
+        return row is not None
+
+    return await asyncio.to_thread(_with_connection, operation)
 
 
 async def has_valid_subscription(user_id: int) -> bool:
@@ -957,7 +1274,10 @@ async def has_valid_subscription(user_id: int) -> bool:
             WHERE u.user_id = ?
               AND u.age_confirmed_at IS NOT NULL
               AND s.status = 'active'
-              AND s.expires_at > ?
+              AND (
+                    s.is_lifetime = 1
+                    OR (s.is_lifetime = 0 AND s.expires_at > ?)
+              )
             """,
             (user_id, now),
         ).fetchone()
@@ -977,7 +1297,8 @@ async def get_due_subscriptions(
             for row in connection.execute(
                 """
                 SELECT * FROM private_subscriptions
-                WHERE status = 'active' AND expires_at <= ?
+                WHERE status = 'active' AND is_lifetime = 0
+                  AND expires_at <= ?
                 ORDER BY expires_at
                 """,
                 (cutoff,),
@@ -999,7 +1320,8 @@ async def mark_subscription_expired(
             """
             UPDATE private_subscriptions
             SET status = 'expired'
-            WHERE user_id = ? AND status = 'active' AND expires_at = ?
+            WHERE user_id = ? AND status = 'active' AND is_lifetime = 0
+              AND expires_at = ?
               AND expires_at <= ?
             """,
             (user_id, expected_expires_at, now),
@@ -1012,13 +1334,39 @@ async def mark_subscription_expired(
                     updated_at = ?
                 WHERE user_id = ? AND expires_at = ?
                   AND status IN ('pending', 'sending')
+                  AND (
+                      reminder_type = 'day_before'
+                      OR scheduled_at <= ?
+                  )
                 """,
-                (now, user_id, expected_expires_at),
+                (now, user_id, expected_expires_at, expected_expires_at),
             )
         connection.commit()
         return cursor.rowcount == 1
 
     return await asyncio.to_thread(_with_connection, operation)
+
+
+async def update_tariff_term(
+    tariff_id: int,
+    duration_days: int | None,
+    *,
+    is_lifetime: bool,
+) -> bool:
+    _validate_subscription_term(duration_days, is_lifetime)
+    now = _timestamp()
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_tariffs
+            SET duration_days = ?, is_lifetime = ?, updated_at = ?
+            WHERE tariff_id = ?
+            """,
+            (duration_days, int(is_lifetime), now, tariff_id),
+        ).rowcount
+        == 1,
+    )
 
 
 async def get_due_subscription_reminders(
@@ -1237,7 +1585,10 @@ async def list_subscriptions(
             """,
             (max(1, min(limit, 200)), max(0, offset)),
         ).fetchall()
-        return [dict(row) for row in rows]
+        result = [dict(row) for row in rows]
+        for subscription in result:
+            subscription["is_lifetime"] = bool(subscription["is_lifetime"])
+        return result
 
     return await asyncio.to_thread(_with_connection, operation)
 
@@ -1258,6 +1609,9 @@ async def list_payment_history(
             """,
             (max(1, min(limit, 200)), max(0, offset)),
         ).fetchall()
-        return [dict(row) for row in rows]
+        result = [dict(row) for row in rows]
+        for order in result:
+            order["is_lifetime"] = bool(order["is_lifetime"])
+        return result
 
     return await asyncio.to_thread(_with_connection, operation)

@@ -47,24 +47,29 @@ def tariff_keyboard(
     language: str,
     *,
     has_active_subscription: bool = False,
+    has_lifetime_subscription: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    for tariff in tariffs:
-        name = tariff["name_ru"] if language == "ru" else tariff["name_en"]
-        period = (
-            f"{tariff['duration_days']} дн."
-            if language == "ru"
-            else f"{tariff['duration_days']} days"
-        )
-        button_text = f"{name} · {tariff['price_stars']} ⭐ · {period}"
-        button_text = _truncate_utf16(button_text, 64)
-        builder.add(
-            InlineKeyboardButton(
-                text=button_text,
-                callback_data=f"tariff:buy:{tariff['tariff_id']}",
-                style="success",
+    if not has_lifetime_subscription:
+        for tariff in tariffs:
+            name = tariff["name_ru"] if language == "ru" else tariff["name_en"]
+            if tariff.get("is_lifetime"):
+                period = "Бессрочно" if language == "ru" else "Lifetime"
+            else:
+                period = (
+                    f"{tariff['duration_days']} дн."
+                    if language == "ru"
+                    else f"{tariff['duration_days']} days"
+                )
+            button_text = f"{name} · {tariff['price_stars']} ⭐ · {period}"
+            button_text = _truncate_utf16(button_text, 64)
+            builder.add(
+                InlineKeyboardButton(
+                    text=button_text,
+                    callback_data=f"tariff:buy:{tariff['tariff_id']}",
+                    style="success",
+                )
             )
-        )
     if has_active_subscription:
         builder.add(
             InlineKeyboardButton(
@@ -205,7 +210,7 @@ def private_tariff_editor_keyboard(tariff: dict) -> InlineKeyboardMarkup:
         ("Название RU", "name_ru"),
         ("Название EN", "name_en"),
         ("Цена в Stars", "price_stars"),
-        ("Длительность, дни", "duration_days"),
+        ("Тип / длительность", "term"),
         ("Порядок отображения", "sort_order"),
     )
     for label, field in fields:
