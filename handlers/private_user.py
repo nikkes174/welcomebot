@@ -13,9 +13,11 @@ from keyboards_private import (
     age_confirmation_keyboard,
     language_keyboard,
     retry_access_keyboard,
+    subscription_payment_keyboard,
     tariff_keyboard,
 )
 from service import private_storage
+from service.payment import PaymentNeedsReview
 from service.private_subscriptions import (
     PrivateChannelNotConfigured,
     PrivateChannelUnavailable,
@@ -40,9 +42,22 @@ COPY = {
         "format": "Выбери интересующий формат",
         "no_tariffs": "Пока нет доступных тарифов. Попробуй позже.",
         "unavailable": "Этот тариф сейчас недоступен. Обнови список тарифов.",
-        "invoice_description": "Оплата доступа на {days} дн.",
-        "invoice_description_lifetime": "Оплата бессрочного доступа.",
-        "payment_error": "Не удалось создать счёт. Попробуй позже.",
+        "payment_error": "Не удалось открыть оплату. Попробуй позже.",
+        "payment_instruction": (
+            "Оплати тариф на странице ЮKassa. Доступ активируется после "
+            "подтверждения платежа."
+        ),
+        "payment_pending": (
+            "Платёж пока не подтверждён. Если ты уже оплатил, попробуй "
+            "проверить ещё раз чуть позже."
+        ),
+        "payment_canceled": (
+            "Платёж отменён. Можно выбрать тариф и попробовать снова."
+        ),
+        "payment_review": (
+            "Платёж проверяется. Не оплачивай повторно; если статус не "
+            "изменится, обратись в поддержку."
+        ),
         "payment_support": (
             "По вопросам оплаты обратись в поддержку: {contact}"
         ),
@@ -81,9 +96,24 @@ COPY = {
         "format": "Choose the format you're interested in",
         "no_tariffs": "There are no available plans right now. Please try later.",
         "unavailable": "This plan is no longer available. Refresh the plan list.",
-        "invoice_description": "Pay for {days} days of access.",
-        "invoice_description_lifetime": "Pay for lifetime access.",
-        "payment_error": "Could not create an invoice. Please try again later.",
+        "payment_error": (
+            "Could not open the payment page. Please try again later."
+        ),
+        "payment_instruction": (
+            "Pay on the YooKassa page. Access will activate after the payment "
+            "is confirmed."
+        ),
+        "payment_pending": (
+            "The payment has not been confirmed yet. If you have already paid, "
+            "check again in a little while."
+        ),
+        "payment_canceled": (
+            "The payment was canceled. Choose a plan to try again."
+        ),
+        "payment_review": (
+            "The payment is being reviewed. Do not pay again; contact support "
+            "if the status does not change."
+        ),
         "payment_support": "For payment assistance, contact support: {contact}",
         "payment_support_unconfigured": (
             "For payment assistance, contact the bot administrator."
@@ -148,7 +178,10 @@ async def _show_format(
     language: str,
     user_id: int,
 ) -> None:
-    tariffs = await private_storage.list_tariffs(active_only=True)
+    tariffs = await private_storage.list_tariffs(
+        active_only=True,
+        purchasable_only=True,
+    )
     has_active_subscription = await private_storage.has_valid_subscription(
         user_id
     )
@@ -287,6 +320,43 @@ async def payment_support(message: types.Message) -> None:
     await message.answer(_text(language, key, **values))
 
 
+async def _send_yookassa_payment_result(
+    message: types.Message,
+    language: str,
+    result: dict,
+) -> None:
+    if not result.get("accepted"):
+        await message.answer(_text(language, "payment_unverified"))
+        return
+    if not result.get("access_active"):
+        await message.answer(_text(language, "no_active_access"))
+        return
+    subscription = result["subscription"]
+    paid_text = (
+        _text(language, "paid_lifetime")
+        if subscription["is_lifetime"]
+        else _text(
+            language,
+            "paid",
+            date=private_storage.format_moscow_datetime(
+                subscription["expires_at"],
+                language=language,
+            ),
+        )
+    )
+    invite_link = result.get("invite_link")
+    if invite_link:
+        await message.answer(
+            paid_text,
+            reply_markup=access_link_keyboard(invite_link, language),
+        )
+    else:
+        await message.answer(
+            _text(language, "paid_link_error"),
+            reply_markup=retry_access_keyboard(language),
+        )
+
+
 @router.callback_query(F.data.startswith("tariff:buy:"))
 async def buy_tariff(callback: types.CallbackQuery) -> None:
     allowed, language = await _require_age(callback)
@@ -312,56 +382,104 @@ async def buy_tariff(callback: types.CallbackQuery) -> None:
     await callback.answer()
     try:
         await private_subscription_service.check_channel_access(callback.bot)
-        order = await private_storage.create_star_order(
+        result = await private_subscription_service.create_yookassa_order(
+            callback.bot,
             callback.from_user.id,
             tariff_id,
         )
-        tariff_name = (
-            order["tariff_name_ru"]
-            if language == "ru"
-            else order["tariff_name_en"]
-        )
-        title = _truncate(tariff_name, 32)
-        description_key = (
-            "invoice_description_lifetime"
-            if order["is_lifetime"]
-            else "invoice_description"
-        )
-        description_values = (
-            {}
-            if order["is_lifetime"]
-            else {"days": order["duration_days"]}
-        )
-        description = _truncate(
-            _text(language, description_key, **description_values),
-            255,
-        )
-        await callback.bot.send_invoice(
-            chat_id=callback.from_user.id,
-            title=title,
-            description=description,
-            payload=order["order_id"],
-            provider_token="",
-            currency="XTR",
-            prices=[
-                types.LabeledPrice(
-                    label=_truncate(tariff_name, 32),
-                    amount=order["amount_stars"],
-                )
-            ],
-        )
+        status = result.get("status")
+        if status == "paid":
+            await _send_yookassa_payment_result(
+                callback.message,
+                language,
+                result.get("settlement", {}),
+            )
+        elif (
+            status in {"pending", "waiting_for_capture"}
+            and result.get("order", {}).get("confirmation_url")
+        ):
+            order = result["order"]
+            await callback.message.answer(
+                _text(language, "payment_instruction"),
+                reply_markup=subscription_payment_keyboard(
+                    order["confirmation_url"],
+                    order["order_id"],
+                    language,
+                ),
+            )
+        elif status == "canceled":
+            await callback.message.answer(_text(language, "payment_canceled"))
+        else:
+            await callback.message.answer(_text(language, "payment_review"))
     except PrivateChannelUnavailable:
         await callback.message.answer(_text(language, "payment_error"))
     except (PermissionError, LookupError):
         await callback.message.answer(_text(language, "unavailable"))
+    except PaymentNeedsReview:
+        await callback.message.answer(_text(language, "payment_review"))
     except Exception:
         logging.exception(
-            "Could not create Telegram Stars invoice for user %s",
+            "Could not create YooKassa payment for user %s",
             callback.from_user.id,
         )
         await callback.message.answer(_text(language, "payment_error"))
-        if "order" in locals():
-            await private_storage.mark_star_order_failed(order["order_id"])
+
+
+@router.callback_query(F.data.startswith("private_payment:check:"))
+async def check_private_payment(callback: types.CallbackQuery) -> None:
+    allowed, language = await _require_age(callback)
+    if not allowed:
+        return
+    try:
+        order_id = (callback.data or "").rsplit(":", 1)[1]
+    except IndexError:
+        await callback.answer(
+            _text(language, "payment_unverified"),
+            show_alert=True,
+        )
+        return
+    try:
+        result = await private_subscription_service.check_yookassa_payment(
+            callback.bot,
+            order_id,
+            user_id=callback.from_user.id,
+        )
+    except Exception:
+        logging.exception(
+            "Could not check YooKassa payment for user %s",
+            callback.from_user.id,
+        )
+        await callback.answer(_text(language, "payment_error"), show_alert=True)
+        return
+
+    status = result.get("status")
+    if status == "paid":
+        await callback.answer()
+        await _send_yookassa_payment_result(
+            callback.message,
+            language,
+            result.get("settlement", {}),
+        )
+    elif status == "canceled":
+        await callback.answer(
+            _text(language, "payment_canceled"),
+            show_alert=True,
+        )
+    elif status in {"pending", "waiting_for_capture", "creating"}:
+        await callback.answer(
+            _text(language, "payment_pending"),
+            show_alert=True,
+        )
+    elif status == "review":
+        await callback.answer(
+            _text(language, "payment_review"),
+            show_alert=True,
+        )
+    else:
+        await callback.answer(
+            _text(language, "payment_unverified"),
+            show_alert=True,
+        )
 
 
 def _truncate(value: str, max_length: int) -> str:

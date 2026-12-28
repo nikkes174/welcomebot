@@ -11,15 +11,17 @@ from zoneinfo import ZoneInfo
 from config import PROTOCOL_DB_PATH
 
 
-MAX_STARS_PRICE = 1_000_000_000
+MAX_TARIFF_PRICE_RUB = 1_000_000_000
 MAX_ACCESS_DAYS = 36_500
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 SUBSCRIPTION_EXPIRY_MIGRATION_KEY = "calendar_expiry_version"
 SUBSCRIPTION_EXPIRY_MIGRATION_VERSION = "1"
 LIFETIME_SCHEMA_MIGRATION_KEY = "private_lifetime_schema_version"
 LIFETIME_SCHEMA_MIGRATION_VERSION = "1"
+PAYMENT_PROVIDER_SCHEMA_MIGRATION_KEY = "private_payment_provider_schema_version"
+PAYMENT_PROVIDER_SCHEMA_MIGRATION_VERSION = "1"
 TARIFF_EDITABLE_FIELDS = frozenset(
-    {"name_ru", "name_en", "price_stars", "duration_days", "sort_order"}
+    {"name_ru", "name_en", "price_rub", "duration_days", "sort_order"}
 )
 
 
@@ -315,6 +317,192 @@ def _migrate_lifetime_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_payment_provider_schema(connection: sqlite3.Connection) -> None:
+    migration = connection.execute(
+        """
+        SELECT setting_value FROM private_settings WHERE setting_key = ?
+        """,
+        (PAYMENT_PROVIDER_SCHEMA_MIGRATION_KEY,),
+    ).fetchone()
+    tariff_columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(private_tariffs)")
+    }
+    order_columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(private_orders)")
+    }
+    schema_is_current = (
+        "price_rub" in tariff_columns
+        and {
+            "amount_rub",
+            "payment_id",
+            "idempotency_key",
+            "confirmation_url",
+        }
+        <= order_columns
+    )
+    if schema_is_current:
+        if (
+            migration is None
+            or migration["setting_value"]
+            != PAYMENT_PROVIDER_SCHEMA_MIGRATION_VERSION
+        ):
+            connection.execute(
+                """
+                INSERT INTO private_settings (
+                    setting_key, setting_value, updated_at
+                )
+                VALUES (?, ?, ?)
+                ON CONFLICT(setting_key) DO UPDATE SET
+                    setting_value = excluded.setting_value,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    PAYMENT_PROVIDER_SCHEMA_MIGRATION_KEY,
+                    PAYMENT_PROVIDER_SCHEMA_MIGRATION_VERSION,
+                    _timestamp(),
+                ),
+            )
+        return
+
+    connection.execute(
+        """
+        CREATE TABLE private_tariffs_payment_new (
+            tariff_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name_ru TEXT NOT NULL,
+            name_en TEXT NOT NULL,
+            price_stars INTEGER
+                CHECK (price_stars IS NULL OR price_stars > 0),
+            price_rub INTEGER
+                CHECK (price_rub IS NULL OR price_rub > 0),
+            duration_days INTEGER,
+            is_lifetime INTEGER NOT NULL DEFAULT 0
+                CHECK (is_lifetime IN (0, 1)),
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            is_active INTEGER NOT NULL DEFAULT 1
+                CHECK (is_active IN (0, 1)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK (
+                (is_lifetime = 1 AND duration_days IS NULL)
+                OR (is_lifetime = 0 AND duration_days > 0)
+            )
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO private_tariffs_payment_new (
+            tariff_id, name_ru, name_en, price_stars, price_rub,
+            duration_days, is_lifetime, sort_order, is_active, created_at,
+            updated_at
+        )
+        SELECT tariff_id, name_ru, name_en, price_stars, NULL, duration_days,
+               is_lifetime, sort_order, is_active, created_at, updated_at
+        FROM private_tariffs
+        """
+    )
+    connection.execute("DROP TABLE private_tariffs")
+    connection.execute(
+        """
+        ALTER TABLE private_tariffs_payment_new RENAME TO private_tariffs
+        """
+    )
+
+    connection.execute(
+        """
+        CREATE TABLE private_orders_payment_new (
+            order_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            tariff_id INTEGER NOT NULL,
+            tariff_name_ru TEXT NOT NULL,
+            tariff_name_en TEXT NOT NULL,
+            amount_stars INTEGER
+                CHECK (amount_stars IS NULL OR amount_stars > 0),
+            amount_rub INTEGER
+                CHECK (amount_rub IS NULL OR amount_rub > 0),
+            duration_days INTEGER,
+            is_lifetime INTEGER NOT NULL DEFAULT 0
+                CHECK (is_lifetime IN (0, 1)),
+            currency TEXT NOT NULL,
+            status TEXT NOT NULL,
+            payment_charge_id TEXT UNIQUE,
+            payment_id TEXT UNIQUE,
+            idempotency_key TEXT UNIQUE,
+            confirmation_url TEXT,
+            review_reason TEXT,
+            created_at TEXT NOT NULL,
+            paid_at TEXT,
+            CHECK (
+                (currency = 'XTR' AND amount_stars IS NOT NULL
+                    AND amount_rub IS NULL)
+                OR
+                (currency = 'RUB' AND amount_stars IS NULL
+                    AND amount_rub IS NOT NULL)
+            ),
+            CHECK (
+                (is_lifetime = 1 AND duration_days IS NULL)
+                OR (is_lifetime = 0 AND duration_days > 0)
+            )
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO private_orders_payment_new (
+            order_id, user_id, tariff_id, tariff_name_ru, tariff_name_en,
+            amount_stars, amount_rub, duration_days, is_lifetime, currency,
+            status, payment_charge_id, created_at, paid_at
+        )
+        SELECT order_id, user_id, tariff_id, tariff_name_ru, tariff_name_en,
+               amount_stars, NULL, duration_days, is_lifetime, currency,
+               status, payment_charge_id, created_at, paid_at
+        FROM private_orders
+        """
+    )
+    connection.execute("DROP TABLE private_orders")
+    connection.execute(
+        """
+        ALTER TABLE private_orders_payment_new RENAME TO private_orders
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX ix_private_orders_created
+        ON private_orders(created_at DESC)
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX ix_private_orders_user_status
+        ON private_orders(user_id, status)
+        """
+    )
+    connection.execute(
+        """
+        CREATE UNIQUE INDEX uq_private_orders_active_rub_user
+        ON private_orders(user_id)
+        WHERE currency = 'RUB'
+          AND status IN ('creating', 'pending', 'waiting_for_capture', 'review')
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO private_settings (setting_key, setting_value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(setting_key) DO UPDATE SET
+            setting_value = excluded.setting_value,
+            updated_at = excluded.updated_at
+        """,
+        (
+            PAYMENT_PROVIDER_SCHEMA_MIGRATION_KEY,
+            PAYMENT_PROVIDER_SCHEMA_MIGRATION_VERSION,
+            _timestamp(),
+        ),
+    )
+
+
 def _database_path() -> str:
     return os.path.abspath(os.getenv("PROTOCOL_DB_PATH", PROTOCOL_DB_PATH))
 
@@ -468,6 +656,7 @@ async def initialize_private_storage() -> None:
         connection.execute("BEGIN IMMEDIATE")
         try:
             _migrate_lifetime_schema(connection)
+            _migrate_payment_provider_schema(connection)
             migration = connection.execute(
                 """
                 SELECT setting_value FROM private_settings
@@ -653,7 +842,7 @@ async def has_confirmed_age(user_id: int) -> bool:
 async def create_tariff(
     name_ru: str,
     name_en: str,
-    price_stars: int,
+    price_rub: int,
     duration_days: int | None,
     sort_order: int | None = None,
     *,
@@ -661,7 +850,7 @@ async def create_tariff(
 ) -> dict[str, Any]:
     name_ru = _validate_name(name_ru, "на русском")
     name_en = _validate_name(name_en, "на английском")
-    _validate_price(price_stars)
+    _validate_price_rub(price_rub)
     _validate_subscription_term(duration_days, is_lifetime)
     if sort_order is not None and type(sort_order) is not int:
         raise ValueError("Sort order must be an integer")
@@ -678,7 +867,7 @@ async def create_tariff(
         cursor = connection.execute(
             """
             INSERT INTO private_tariffs (
-                name_ru, name_en, price_stars, duration_days, is_lifetime,
+                name_ru, name_en, price_rub, duration_days, is_lifetime,
                 sort_order, is_active, created_at, updated_at
             )
             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
@@ -686,7 +875,7 @@ async def create_tariff(
             (
                 name_ru,
                 name_en,
-                price_stars,
+                price_rub,
                 duration_days,
                 int(is_lifetime),
                 order,
@@ -719,11 +908,11 @@ def _validate_name(value: str, label: str) -> str:
     return value
 
 
-def _validate_price(value: int) -> None:
-    if type(value) is not int or not 1 <= value <= MAX_STARS_PRICE:
+def _validate_price_rub(value: int) -> None:
+    if type(value) is not int or not 1 <= value <= MAX_TARIFF_PRICE_RUB:
         raise ValueError(
-            "Стоимость в Stars должна быть целым числом от 1 до "
-            f"{MAX_STARS_PRICE}."
+            "Стоимость в рублях должна быть целым числом от 1 до "
+            f"{MAX_TARIFF_PRICE_RUB}."
         )
 
 
@@ -754,8 +943,8 @@ def _validate_field(field: str, value: Any) -> Any:
     if field in {"name_ru", "name_en"}:
         language_label = "на русском" if field == "name_ru" else "на английском"
         return _validate_name(value, language_label)
-    if field == "price_stars":
-        _validate_price(value)
+    if field == "price_rub":
+        _validate_price_rub(value)
     elif field == "duration_days":
         _validate_duration(value)
     elif field == "sort_order" and (
@@ -781,9 +970,18 @@ async def get_tariff(tariff_id: int) -> dict[str, Any] | None:
     return result
 
 
-async def list_tariffs(*, active_only: bool = False) -> list[dict[str, Any]]:
+async def list_tariffs(
+    *,
+    active_only: bool = False,
+    purchasable_only: bool = False,
+) -> list[dict[str, Any]]:
     def operation(connection: sqlite3.Connection):
-        where = "WHERE is_active = 1" if active_only else ""
+        conditions = []
+        if active_only:
+            conditions.append("is_active = 1")
+        if purchasable_only:
+            conditions.append("price_rub IS NOT NULL")
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         rows = connection.execute(
             f"""
             SELECT * FROM private_tariffs {where}
@@ -934,6 +1132,101 @@ async def get_setting(key: str) -> str | None:
     )
 
 
+async def create_rub_order(
+    user_id: int,
+    tariff_id: int,
+) -> dict[str, Any]:
+    order_id = uuid.uuid4().hex
+    idempotency_key = uuid.uuid4().hex
+    now = _timestamp()
+
+    def operation(connection: sqlite3.Connection):
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            user = connection.execute(
+                "SELECT age_confirmed_at FROM private_users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if user is None or not user["age_confirmed_at"]:
+                raise PermissionError("Age confirmation is required")
+            subscription = connection.execute(
+                """
+                SELECT is_lifetime, status FROM private_subscriptions
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+            if (
+                subscription is not None
+                and subscription["status"] == "active"
+                and subscription["is_lifetime"]
+            ):
+                raise PermissionError("Lifetime access is already active")
+
+            existing = connection.execute(
+                """
+                SELECT * FROM private_orders
+                WHERE user_id = ? AND currency = 'RUB'
+                  AND status IN (
+                      'creating', 'pending', 'waiting_for_capture', 'review'
+                  )
+                ORDER BY created_at DESC, order_id DESC
+                LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+            if existing is not None:
+                connection.commit()
+                return _row_dict(existing)
+
+            tariff = connection.execute(
+                """
+                SELECT * FROM private_tariffs
+                WHERE tariff_id = ? AND is_active = 1 AND price_rub IS NOT NULL
+                """,
+                (tariff_id,),
+            ).fetchone()
+            if tariff is None:
+                raise LookupError("Tariff is unavailable or has no RUB price")
+
+            connection.execute(
+                """
+                INSERT INTO private_orders (
+                    order_id, user_id, tariff_id, tariff_name_ru, tariff_name_en,
+                    amount_stars, amount_rub, duration_days, is_lifetime,
+                    currency, status, idempotency_key, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, 'RUB', 'creating', ?, ?)
+                """,
+                (
+                    order_id,
+                    user_id,
+                    tariff_id,
+                    tariff["name_ru"],
+                    tariff["name_en"],
+                    tariff["price_rub"],
+                    tariff["duration_days"],
+                    tariff["is_lifetime"],
+                    idempotency_key,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM private_orders WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+            connection.commit()
+            return _row_dict(row)
+        except Exception:
+            connection.rollback()
+            raise
+
+    result = await asyncio.to_thread(_with_connection, operation)
+    if result is not None:
+        result["is_lifetime"] = bool(result["is_lifetime"])
+    return result
+
+
 async def create_star_order(
     user_id: int,
     tariff_id: int,
@@ -1005,6 +1298,106 @@ async def create_star_order(
 
     return _with_lifetime_flag(
         await asyncio.to_thread(_with_connection, operation)
+    )
+
+
+async def get_private_order(order_id: str) -> dict[str, Any] | None:
+    result = await asyncio.to_thread(
+        _with_connection,
+        lambda connection: _row_dict(
+            connection.execute(
+                "SELECT * FROM private_orders WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+        ),
+    )
+    return _with_lifetime_flag(result)
+
+
+async def get_open_rub_orders(limit: int = 100) -> list[dict[str, Any]]:
+    rows = await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            SELECT * FROM private_orders
+            WHERE currency = 'RUB'
+              AND status IN ('creating', 'pending', 'waiting_for_capture')
+            ORDER BY created_at, order_id
+            LIMIT ?
+            """,
+            (max(1, min(limit, 500)),),
+        ).fetchall(),
+    )
+    result = [_row_dict(row) for row in rows]
+    for order in result:
+        order["is_lifetime"] = bool(order["is_lifetime"])
+    return result
+
+
+async def bind_rub_provider_payment(
+    order_id: str,
+    payment_id: str,
+    confirmation_url: str | None,
+    status: str,
+) -> dict[str, Any] | None:
+    def operation(connection: sqlite3.Connection):
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            updated = connection.execute(
+                """
+                UPDATE private_orders
+                SET payment_id = ?, confirmation_url = ?, status = ?,
+                    review_reason = NULL
+                WHERE order_id = ? AND currency = 'RUB'
+                  AND status IN ('creating', 'pending', 'waiting_for_capture')
+                  AND (payment_id IS NULL OR payment_id = ?)
+                """,
+                (payment_id, confirmation_url, status, order_id, payment_id),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                return None
+            row = connection.execute(
+                "SELECT * FROM private_orders WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+            connection.commit()
+            return _row_dict(row)
+        except sqlite3.IntegrityError:
+            connection.rollback()
+            return None
+        except Exception:
+            connection.rollback()
+            raise
+
+    result = await asyncio.to_thread(_with_connection, operation)
+    return _with_lifetime_flag(result)
+
+
+async def update_rub_order_status(
+    order_id: str,
+    status: str,
+    review_reason: str | None = None,
+) -> bool:
+    if status not in {
+        "creating",
+        "pending",
+        "waiting_for_capture",
+        "canceled",
+        "review",
+    }:
+        raise ValueError("Unsupported private payment status")
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_orders
+            SET status = ?, review_reason = ?
+            WHERE order_id = ? AND currency = 'RUB' AND status != 'paid'
+            """,
+            (status, review_reason, order_id),
+        ).rowcount
+        == 1,
     )
 
 
@@ -1087,17 +1480,28 @@ async def fail_pre_checkout(order_id: str, user_id: int) -> None:
     )
 
 
-async def settle_star_payment(
+async def _settle_private_order(
     order_id: str,
     *,
     user_id: int,
     currency: str,
-    total_amount: int,
-    payment_charge_id: str,
-    paid_at: datetime | None = None,
+    amount: int,
+    payment_reference: str,
+    amount_column: str,
+    payment_column: str,
+    allowed_statuses: tuple[str, ...],
+    paid_at: datetime | None,
+    require_bound_payment: bool,
 ) -> dict[str, Any]:
-    now = paid_at or _now()
-    paid_at_text = _timestamp(now)
+    if amount_column not in {"amount_stars", "amount_rub"}:
+        raise ValueError("Unsupported order amount column")
+    if payment_column not in {"payment_charge_id", "payment_id"}:
+        raise ValueError("Unsupported payment reference column")
+    if not allowed_statuses:
+        raise ValueError("At least one payable status is required")
+
+    paid_at = paid_at or _now()
+    paid_at_text = _timestamp(paid_at)
 
     def operation(connection: sqlite3.Connection):
         connection.execute("BEGIN IMMEDIATE")
@@ -1112,9 +1516,8 @@ async def settle_star_payment(
             if (
                 order["user_id"] != user_id
                 or order["currency"] != currency
-                or currency != "XTR"
-                or order["amount_stars"] != total_amount
-                or not payment_charge_id
+                or order[amount_column] != amount
+                or not payment_reference
             ):
                 connection.commit()
                 return {"accepted": False, "reason": "payment_mismatch"}
@@ -1123,7 +1526,7 @@ async def settle_star_payment(
                     "SELECT * FROM private_subscriptions WHERE user_id = ?",
                     (user_id,),
                 ).fetchone()
-                if order["payment_charge_id"] == payment_charge_id:
+                if order[payment_column] == payment_reference:
                     connection.commit()
                     return {
                         "accepted": True,
@@ -1133,9 +1536,15 @@ async def settle_star_payment(
                     }
                 connection.commit()
                 return {"accepted": False, "reason": "already_paid"}
-            if order["status"] != "pending":
+            if order["status"] not in allowed_statuses:
                 connection.commit()
                 return {"accepted": False, "reason": "not_pending"}
+            if (
+                require_bound_payment
+                and order[payment_column] != payment_reference
+            ):
+                connection.commit()
+                return {"accepted": False, "reason": "payment_mismatch"}
 
             user = connection.execute(
                 "SELECT age_confirmed_at FROM private_users WHERE user_id = ?",
@@ -1149,7 +1558,7 @@ async def settle_star_payment(
                 "SELECT * FROM private_subscriptions WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
-            now_utc = _as_utc(now)
+            now_utc = _as_utc(paid_at)
             existing_is_lifetime = bool(
                 existing
                 and existing["status"] == "active"
@@ -1157,9 +1566,7 @@ async def settle_star_payment(
             )
             order_is_lifetime = bool(order["is_lifetime"])
             preserve_lifetime = existing_is_lifetime and not order_is_lifetime
-            if preserve_lifetime:
-                expires_at_text = None
-            elif order_is_lifetime:
+            if preserve_lifetime or order_is_lifetime:
                 expires_at_text = None
             else:
                 base = now_utc
@@ -1171,14 +1578,24 @@ async def settle_star_payment(
                     base + timedelta(days=order["duration_days"])
                 )
 
-            connection.execute(
-                """
+            placeholders = ",".join("?" for _ in allowed_statuses)
+            updated = connection.execute(
+                f"""
                 UPDATE private_orders
-                SET status = 'paid', paid_at = ?, payment_charge_id = ?
-                WHERE order_id = ? AND status = 'pending'
+                SET status = 'paid', paid_at = ?, {payment_column} = ?
+                WHERE order_id = ? AND status IN ({placeholders})
                 """,
-                (paid_at_text, payment_charge_id, order_id),
+                (
+                    paid_at_text,
+                    payment_reference,
+                    order_id,
+                    *allowed_statuses,
+                ),
             )
+            if updated.rowcount != 1:
+                connection.commit()
+                return {"accepted": False, "reason": "not_pending"}
+
             if not preserve_lifetime:
                 connection.execute(
                     """
@@ -1225,6 +1642,7 @@ async def settle_star_payment(
                         expires_at_text,
                         paid_at_text,
                     )
+
             stored_order = connection.execute(
                 "SELECT * FROM private_orders WHERE order_id = ?",
                 (order_id,),
@@ -1251,6 +1669,53 @@ async def settle_star_payment(
     for key in ("order", "subscription"):
         _with_lifetime_flag(result.get(key))
     return result
+
+
+async def settle_star_payment(
+    order_id: str,
+    *,
+    user_id: int,
+    currency: str,
+    total_amount: int,
+    payment_charge_id: str,
+    paid_at: datetime | None = None,
+) -> dict[str, Any]:
+    if currency != "XTR":
+        return {"accepted": False, "reason": "payment_mismatch"}
+    return await _settle_private_order(
+        order_id,
+        user_id=user_id,
+        currency="XTR",
+        amount=total_amount,
+        payment_reference=payment_charge_id,
+        amount_column="amount_stars",
+        payment_column="payment_charge_id",
+        allowed_statuses=("pending",),
+        paid_at=paid_at,
+        require_bound_payment=False,
+    )
+
+
+async def settle_yookassa_payment(
+    order_id: str,
+    *,
+    user_id: int,
+    amount_rub: int,
+    payment_id: str,
+    paid_at: datetime | None = None,
+) -> dict[str, Any]:
+    return await _settle_private_order(
+        order_id,
+        user_id=user_id,
+        currency="RUB",
+        amount=amount_rub,
+        payment_reference=payment_id,
+        amount_column="amount_rub",
+        payment_column="payment_id",
+        allowed_statuses=("creating", "pending", "waiting_for_capture"),
+        paid_at=paid_at,
+        require_bound_payment=True,
+    )
 
 
 async def get_subscription(user_id: int) -> dict[str, Any] | None:

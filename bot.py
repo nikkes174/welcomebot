@@ -40,7 +40,8 @@ async def on_startup(bot: Bot) -> None:
         await private_subscription_service.check_channel_access(bot)
     except PrivateChannelUnavailable:
         logging.error(
-            "Private channel access is unavailable; Stars invoices will be "
+            "Private channel access is unavailable; subscription payments "
+            "will be "
             "blocked until channel configuration and bot rights are fixed."
         )
     else:

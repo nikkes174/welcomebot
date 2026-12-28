@@ -416,6 +416,31 @@ class PaymentService:
 
         return await asyncio.to_thread(call_sdk)
 
+    async def prepare_return_url(self, bot: Bot) -> None:
+        """Configure the shared YooKassa redirect URL for another product flow."""
+        await self._configure_return_url(bot)
+
+    def get_return_url(self) -> str:
+        return self._return_url()
+
+    async def create_provider_payment(
+        self,
+        payload: dict,
+        idempotency_key: str,
+    ):
+        return await self._provider_call(
+            "create_payment",
+            payload,
+            idempotency_key,
+        )
+
+    async def get_provider_payment(self, payment_id: str):
+        return await self._provider_call("find_payment", payment_id)
+
+    @staticmethod
+    def provider_field(value, name: str, default=None):
+        return PaymentService._field(value, name, default)
+
     async def _submit_order(self, order: dict) -> dict:
         if order["status"] != "creating" or order["payment_id"]:
             raise PaymentNeedsReview("Order is no longer awaiting creation")

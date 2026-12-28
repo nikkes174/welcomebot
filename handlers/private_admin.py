@@ -9,6 +9,7 @@ from aiogram.fsm.context import FSMContext
 from config import ADMINS
 from keyboards_private import (
     confirm_tariff_delete_keyboard,
+    format_rubles,
     private_admin_keyboard,
     private_admin_list_keyboard,
     private_photo_keyboard,
@@ -23,7 +24,7 @@ router = Router()
 EDITABLE_FIELDS = {
     "name_ru": "Название на русском",
     "name_en": "Название на английском",
-    "price_stars": "Стоимость в Telegram Stars",
+    "price_rub": "Стоимость в рублях",
     "term": "Тип и длительность доступа",
     "sort_order": "Порядок отображения",
 }
@@ -33,9 +34,13 @@ STATUS_NAMES = {
     "expiring": "Завершается",
 }
 PAYMENT_STATUS_NAMES = {
+    "creating": "Создаётся",
     "pending": "Ожидает оплаты",
+    "waiting_for_capture": "Ожидает подтверждения",
     "paid": "Оплачен",
+    "canceled": "Отменён",
     "failed": "Не прошёл",
+    "review": "Требует проверки",
 }
 ADMIN_LIST_PAGE_SIZE = 20
 
@@ -94,10 +99,15 @@ async def _show_tariff(message: types.Message, tariff_id: int) -> None:
         if tariff["is_lifetime"]
         else f"{tariff['duration_days']} дн."
     )
+    price = (
+        format_rubles(tariff["price_rub"])
+        if tariff["price_rub"] is not None
+        else "Не задана"
+    )
     await message.answer(
         f"<b>{escape(tariff['name_ru'])}</b>\n"
         f"Название EN: {escape(tariff['name_en'])}\n"
-        f"Стоимость: {tariff['price_stars']} ⭐\n"
+        f"Стоимость: {price}\n"
         f"Доступ: {duration}\n"
         f"Порядок: {tariff['sort_order']}\n"
         f"Статус: {status}",
@@ -166,7 +176,7 @@ async def add_tariff_start(
         "Отправь четыре строки:\n"
         "1. Название на русском\n"
         "2. Название на английском\n"
-        "3. Стоимость в Stars (целое число)\n"
+        "3. Стоимость в рублях (целое число)\n"
         "4. 30 дней, 90 дней или «Бессрочно»\n\n"
         "Новый тариф будет включён и добавлен в конец списка. "
         "Для отмены отправь /cancel."
@@ -184,7 +194,7 @@ async def add_tariff_receive(
     values = (message.text or "").splitlines()
     if len(values) != 4:
         await message.answer(
-            "Нужно отправить ровно четыре строки: RU, EN, цена Stars, "
+            "Нужно отправить ровно четыре строки: RU, EN, цена в рублях, "
             "срок (30, 90 или «Бессрочно»)."
         )
         return
@@ -309,7 +319,7 @@ async def edit_tariff_receive(
                     is_lifetime=False,
                 )
         else:
-            if field in {"price_stars", "sort_order"}:
+            if field in {"price_rub", "sort_order"}:
                 try:
                     value = int(raw_value)
                 except ValueError:
@@ -617,12 +627,17 @@ async def payment_history(callback: types.CallbackQuery) -> None:
             if row["is_lifetime"]
             else f"{row['duration_days']} дн."
         )
+        amount = (
+            format_rubles(row["amount_rub"])
+            if row["amount_rub"] is not None
+            else f"{row['amount_stars']} XTR"
+        )
         blocks.append(
             "\n".join(
                 (
                     _person_label(row),
                     f"Тариф: {row['tariff_name_ru']}",
-                    f"Стоимость: {row['amount_stars']} ⭐",
+                    f"Стоимость: {amount}",
                     f"Длительность: {duration}",
                     (
                         "Статус: "

@@ -24,6 +24,38 @@ from service.private_subscriptions import (
     PrivateChannelUnavailable,
     PrivateSubscriptionService,
 )
+from service.payment import PaymentService
+
+
+class MockPrivateYooKassa:
+    def __init__(self):
+        self.payments = {}
+        self.idempotency_payments = {}
+        self.create_calls = []
+
+    def create_payment(self, payload, idempotency_key):
+        self.create_calls.append((payload, idempotency_key))
+        existing = self.idempotency_payments.get(idempotency_key)
+        if existing is not None:
+            return self.payments[existing]
+        payment_id = f"private-payment-{len(self.payments) + 1}"
+        payment = {
+            "id": payment_id,
+            "status": "pending",
+            "paid": False,
+            "amount": dict(payload["amount"]),
+            "metadata": dict(payload["metadata"]),
+            "confirmation": {
+                "confirmation_url": f"https://yookassa.test/{payment_id}"
+            },
+            "captured_at": None,
+        }
+        self.payments[payment_id] = payment
+        self.idempotency_payments[idempotency_key] = payment_id
+        return payment
+
+    def find_payment(self, payment_id):
+        return self.payments[payment_id]
 
 
 class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
@@ -35,7 +67,8 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 "PROTOCOL_DB_PATH": os.path.join(
                     self.temp_dir.name,
                     "private.sqlite3",
-                )
+                ),
+                "YOOKASSA_RETURN_URL": "https://t.me/test_private_bot",
             },
         )
         self.env_patch.start()
@@ -56,6 +89,15 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         return user_id
 
     async def _order(self, user_id, tariff):
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            connection.execute(
+                "UPDATE private_tariffs SET price_stars = ? WHERE tariff_id = ?",
+                (tariff["price_rub"], tariff["tariff_id"]),
+            )
+            connection.commit()
+        finally:
+            connection.close()
         return await private_storage.create_star_order(
             user_id,
             tariff["tariff_id"],
@@ -124,14 +166,14 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                     "tariff_id": 7,
                     "name_ru": "Неделя",
                     "name_en": "Week",
-                    "price_stars": 99,
+                    "price_rub": 99,
                     "duration_days": 7,
                 },
                 {
                     "tariff_id": 8,
                     "name_ru": "Месяц",
                     "name_en": "Month",
-                    "price_stars": 299,
+                    "price_rub": 299,
                     "duration_days": 30,
                 },
             ],
@@ -206,6 +248,52 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             connection.close()
         self.assertEqual(row, ("legacy-order", 12345))
 
+    async def test_payment_schema_reinitialization_preserves_bound_yookassa_order(
+        self,
+    ):
+        user_id = await self._ready_user(1201)
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        provider = MockPrivateYooKassa()
+        service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot"))
+        )
+        result = await service.create_yookassa_order(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+        before = result["order"]
+
+        connection = sqlite3.connect(os.environ["PROTOCOL_DB_PATH"])
+        try:
+            connection.execute(
+                "DELETE FROM private_settings WHERE setting_key = ?",
+                (private_storage.PAYMENT_PROVIDER_SCHEMA_MIGRATION_KEY,),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        await private_storage.initialize_private_storage()
+        after = await private_storage.get_private_order(before["order_id"])
+
+        self.assertEqual(after["payment_id"], before["payment_id"])
+        self.assertEqual(after["idempotency_key"], before["idempotency_key"])
+        self.assertEqual(
+            after["confirmation_url"],
+            before["confirmation_url"],
+        )
+        self.assertEqual(after["amount_rub"], 500)
+        self.assertEqual(after["currency"], "RUB")
+
     async def test_lifetime_schema_migration_preserves_legacy_entitlements(self):
         user_id = await self._ready_user(1200)
         database_path = os.environ["PROTOCOL_DB_PATH"]
@@ -263,6 +351,12 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             )
             connection.execute(
                 """
+                DELETE FROM private_settings WHERE setting_key = ?
+                """,
+                (private_storage.PAYMENT_PROVIDER_SCHEMA_MIGRATION_KEY,),
+            )
+            connection.execute(
+                """
                 INSERT INTO private_tariffs (
                     tariff_id, name_ru, name_en, price_stars, duration_days,
                     sort_order, is_active, created_at, updated_at
@@ -312,7 +406,11 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         subscription = await private_storage.get_subscription(user_id)
         self.assertEqual(tariff["duration_days"], 30)
         self.assertFalse(tariff["is_lifetime"])
+        self.assertEqual(tariff["price_stars"], 250)
+        self.assertIsNone(tariff["price_rub"])
         self.assertEqual(order["payment_charge_id"], "legacy-charge")
+        self.assertEqual(order["amount_stars"], 250)
+        self.assertIsNone(order["amount_rub"])
         self.assertEqual(order["duration_days"], 30)
         self.assertFalse(order["is_lifetime"])
         self.assertEqual(subscription["expires_at"], expires_at)
@@ -489,7 +587,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             "paid",
         )
 
-    async def test_tariff_checkout_creates_stars_invoice_from_snapshot(self):
+    async def test_tariff_checkout_opens_yookassa_payment_page(self):
         user_id = await self._ready_user(31, "en")
         tariff = await private_storage.create_tariff(
             "Три дня",
@@ -498,7 +596,6 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             3,
         )
         bot = SimpleNamespace(
-            send_invoice=AsyncMock(),
             get_chat=AsyncMock(return_value=SimpleNamespace(type="channel")),
             get_me=AsyncMock(return_value=SimpleNamespace(id=999)),
             get_chat_member=AsyncMock(
@@ -512,21 +609,291 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             bot=bot,
             answer=AsyncMock(),
         )
+        order = {
+            "order_id": "rub-order-test",
+            "confirmation_url": "https://yookassa.test/checkout",
+        }
         with patch(
             "service.private_subscriptions.PRIVATE_CHANNEL_ID",
             -1001122334455,
         ):
-            await private_user.buy_tariff(callback)
+            with patch.object(
+                private_user.private_subscription_service,
+                "create_yookassa_order",
+                new=AsyncMock(
+                    return_value={"status": "pending", "order": order}
+                ),
+            ) as create_order:
+                await private_user.buy_tariff(callback)
 
-        invoice = bot.send_invoice.await_args.kwargs
-        self.assertEqual(invoice["currency"], "XTR")
-        self.assertEqual(invoice["provider_token"], "")
-        self.assertEqual(invoice["title"], "Three days")
-        self.assertEqual(invoice["prices"][0].amount, 42)
-        self.assertEqual(invoice["description"], "Pay for 3 days of access.")
-        stored = await private_storage.get_star_order(invoice["payload"])
-        self.assertEqual(stored["amount_stars"], 42)
-        self.assertEqual(stored["duration_days"], 3)
+        create_order.assert_awaited_once_with(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+        payment_message = callback.message.answer.await_args
+        self.assertIn("YooKassa page", payment_message.args[0])
+        markup = payment_message.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(markup[0][0].url, order["confirmation_url"])
+        self.assertEqual(
+            markup[1][0].callback_data,
+            "private_payment:check:rub-order-test",
+        )
+        self.assertIn(
+            "42 ₽",
+            tariff_keyboard([tariff], "en").inline_keyboard[0][0].text,
+        )
+
+    async def test_yookassa_payment_is_idempotent_and_activates_only_after_server_check(
+        self,
+    ):
+        user_id = await self._ready_user(33)
+        tariff = await private_storage.create_tariff("Месяц", "Month", 500, 30)
+        provider = MockPrivateYooKassa()
+        service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        paid_at = datetime(2026, 12, 20, 9, 30, tzinfo=timezone.utc)
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot")),
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+paid")
+            ),
+        )
+
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001122334455,
+        ):
+            first = await service.create_yookassa_order(
+                bot,
+                user_id,
+                tariff["tariff_id"],
+            )
+            second = await service.create_yookassa_order(
+                bot,
+                user_id,
+                tariff["tariff_id"],
+            )
+            self.assertEqual(first["status"], "pending")
+            self.assertEqual(second["status"], "pending")
+            self.assertEqual(len(provider.create_calls), 1)
+            self.assertIsNone(await private_storage.get_subscription(user_id))
+
+            order = first["order"]
+            self.assertEqual(order["amount_rub"], 500)
+            self.assertIsNone(order["amount_stars"])
+            self.assertEqual(order["currency"], "RUB")
+            payment = provider.payments[order["payment_id"]]
+            payment["status"] = "succeeded"
+            payment["paid"] = True
+            payment["captured_at"] = paid_at.isoformat()
+
+            confirmed = await service.check_yookassa_payment(
+                bot,
+                order["order_id"],
+                user_id=user_id,
+            )
+            self.assertEqual(confirmed["status"], "paid")
+            self.assertTrue(confirmed["settlement"]["accepted"])
+            subscription = await private_storage.get_subscription(user_id)
+            self.assertEqual(
+                datetime.fromisoformat(subscription["expires_at"]),
+                paid_at + timedelta(days=30),
+            )
+            duplicate = await service.check_yookassa_payment(
+                bot,
+                order["order_id"],
+                user_id=user_id,
+            )
+            self.assertTrue(duplicate["settlement"]["duplicate"])
+            self.assertEqual(
+                (await private_storage.get_subscription(user_id))["expires_at"],
+                subscription["expires_at"],
+            )
+
+    async def test_yookassa_mismatched_payment_is_not_activated(self):
+        user_id = await self._ready_user(34)
+        tariff = await private_storage.create_tariff("90 дней", "90 days", 900, 90)
+        provider = MockPrivateYooKassa()
+        service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot"))
+        )
+        order = await service.create_yookassa_order(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+        payment = provider.payments[order["order"]["payment_id"]]
+        payment["status"] = "succeeded"
+        payment["paid"] = True
+        payment["amount"]["value"] = "901.00"
+        payment["captured_at"] = datetime.now(timezone.utc).isoformat()
+
+        result = await service.check_yookassa_payment(
+            bot,
+            order["order"]["order_id"],
+            user_id=user_id,
+        )
+
+        self.assertEqual(result["status"], "review")
+        self.assertIsNone(await private_storage.get_subscription(user_id))
+
+    async def test_yookassa_rejects_payment_with_wrong_buyer_metadata(self):
+        user_id = await self._ready_user(36)
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        provider = MockPrivateYooKassa()
+        service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot"))
+        )
+        order_result = await service.create_yookassa_order(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+        payment = provider.payments[order_result["order"]["payment_id"]]
+        payment["status"] = "succeeded"
+        payment["paid"] = True
+        payment["metadata"]["user_id"] = "999999"
+        payment["captured_at"] = datetime.now(timezone.utc).isoformat()
+
+        result = await service.check_yookassa_payment(
+            bot,
+            order_result["order"]["order_id"],
+            user_id=user_id,
+        )
+
+        self.assertEqual(result["status"], "review")
+        self.assertIsNone(await private_storage.get_subscription(user_id))
+
+    async def test_yookassa_canceled_payment_allows_a_new_order(self):
+        user_id = await self._ready_user(37)
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        provider = MockPrivateYooKassa()
+        service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot"))
+        )
+        first = await service.create_yookassa_order(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+        provider.payments[first["order"]["payment_id"]]["status"] = "canceled"
+
+        canceled = await service.check_yookassa_payment(
+            bot,
+            first["order"]["order_id"],
+            user_id=user_id,
+        )
+        second = await service.create_yookassa_order(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+
+        self.assertEqual(canceled["status"], "canceled")
+        self.assertEqual(second["status"], "pending")
+        self.assertNotEqual(
+            second["order"]["payment_id"],
+            first["order"]["payment_id"],
+        )
+        self.assertEqual(len(provider.create_calls), 2)
+        self.assertIsNone(await private_storage.get_subscription(user_id))
+
+    async def test_yookassa_unknown_status_is_reviewed_without_access(self):
+        user_id = await self._ready_user(38)
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        provider = MockPrivateYooKassa()
+        service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot"))
+        )
+        order_result = await service.create_yookassa_order(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+        provider.payments[order_result["order"]["payment_id"]]["status"] = (
+            "processing_unknown"
+        )
+
+        result = await service.check_yookassa_payment(
+            bot,
+            order_result["order"]["order_id"],
+            user_id=user_id,
+        )
+
+        self.assertEqual(result["status"], "review")
+        self.assertIsNone(await private_storage.get_subscription(user_id))
+
+    async def test_yookassa_payment_recovery_uses_provider_capture_time(self):
+        user_id = await self._ready_user(35)
+        tariff = await private_storage.create_tariff("90 дней", "90 days", 900, 90)
+        provider = MockPrivateYooKassa()
+        first_service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot")),
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+recovered")
+            ),
+        )
+        order_result = await first_service.create_yookassa_order(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+        paid_at = datetime(2026, 12, 21, 11, 15, tzinfo=timezone.utc)
+        payment = provider.payments[order_result["order"]["payment_id"]]
+        payment["status"] = "succeeded"
+        payment["paid"] = True
+        payment["captured_at"] = paid_at.isoformat()
+
+        restarted_service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001122334455,
+        ):
+            self.assertEqual(
+                await restarted_service.process_open_yookassa_payments(bot),
+                1,
+            )
+        subscription = await private_storage.get_subscription(user_id)
+        self.assertEqual(
+            datetime.fromisoformat(subscription["expires_at"]),
+            paid_at + timedelta(days=90),
+        )
 
     async def test_successful_payment_passes_message_time_to_settlement(self):
         user_id = await self._ready_user(32, "en")
@@ -585,7 +952,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             await private_storage.update_tariff(
                 tariff["tariff_id"],
-                "price_stars",
+                "price_rub",
                 140,
             )
         )
@@ -1582,7 +1949,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PrivateChannelNotConfigured):
                 await service.check_channel_access(bot)
 
-    async def test_unavailable_channel_blocks_invoice_before_order_creation(self):
+    async def test_unavailable_channel_blocks_payment_before_order_creation(self):
         user_id = await self._ready_user(1201)
         tariff = await private_storage.create_tariff("Месяц", "Month", 250, 30)
         bot = SimpleNamespace(
@@ -1612,7 +1979,10 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
 
         bot.send_invoice.assert_not_awaited()
         self.assertEqual(await private_storage.list_payment_history(), [])
-        self.assertIn("Не удалось создать счёт", callback.message.answer.await_args.args[0])
+        self.assertIn(
+            "Не удалось открыть оплату",
+            callback.message.answer.await_args.args[0],
+        )
 
     async def test_successful_payment_journal_recovers_sqlite_failure_after_restart(
         self,

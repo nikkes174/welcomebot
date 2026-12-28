@@ -6,6 +6,7 @@ import logging
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -23,6 +24,13 @@ from config import (
 )
 from keyboards_private import subscription_renewal_keyboard
 from service import private_storage
+from service.payment import (
+    ACTIVE_PROVIDER_STATUSES,
+    IDEMPOTENCY_KEY_TTL,
+    PaymentNeedsReview,
+    PaymentService,
+    payment_service,
+)
 
 
 MAX_SUBSCRIPTION_REMINDER_ATTEMPTS = 5
@@ -63,8 +71,13 @@ class PrivateChannelNotConfigured(PrivateChannelUnavailable):
 
 
 class PrivateSubscriptionService:
-    def __init__(self, interval_seconds: int = SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS):
+    def __init__(
+        self,
+        interval_seconds: int = SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS,
+        payment_gateway: PaymentService | None = None,
+    ):
         self.interval_seconds = interval_seconds
+        self.payment_gateway = payment_gateway or payment_service
         self._user_locks: defaultdict[int, asyncio.Lock] = defaultdict(
             asyncio.Lock
         )
@@ -257,46 +270,391 @@ class PrivateSubscriptionService:
                 payment_charge_id=payment_charge_id,
                 paid_at=paid_at,
             )
-            if not result["accepted"]:
-                return result
-            subscription = result["subscription"]
-            is_lifetime = bool(subscription["is_lifetime"])
-            expires_at = (
-                datetime.fromisoformat(subscription["expires_at"])
-                if subscription["expires_at"] is not None
-                else None
-            )
-            if (
-                subscription["status"] != "active"
-                or (
-                    not is_lifetime
-                    and (
-                        expires_at is None
-                        or expires_at <= datetime.now(timezone.utc)
-                    )
-                )
-            ):
-                result["access_active"] = False
-                result["invite_link"] = None
-                return result
-            result["access_active"] = True
-            try:
-                invite_link = await self._create_invite_link(
-                    bot,
-                    user_id,
-                    subscription["expires_at"],
-                )
-            except Exception as error:
-                logging.exception(
-                    "Payment was recorded, but an invite link could not be "
-                    "created for user %s (%s)",
-                    user_id,
-                    type(error).__name__,
-                )
-                result["invite_link"] = None
-            else:
-                result["invite_link"] = invite_link
+            return await self._attach_access_result(bot, user_id, result)
+
+    async def _attach_access_result(
+        self,
+        bot: Bot,
+        user_id: int,
+        result: dict,
+    ) -> dict:
+        if not result.get("accepted"):
             return result
+        subscription = result.get("subscription")
+        if subscription is None:
+            result["access_active"] = False
+            result["invite_link"] = None
+            return result
+        is_lifetime = bool(subscription["is_lifetime"])
+        expires_at = (
+            datetime.fromisoformat(subscription["expires_at"])
+            if subscription["expires_at"] is not None
+            else None
+        )
+        if (
+            subscription["status"] != "active"
+            or (
+                not is_lifetime
+                and (
+                    expires_at is None
+                    or expires_at <= datetime.now(timezone.utc)
+                )
+            )
+        ):
+            result["access_active"] = False
+            result["invite_link"] = None
+            return result
+        result["access_active"] = True
+        try:
+            invite_link = await self._create_invite_link(
+                bot,
+                user_id,
+                subscription["expires_at"],
+            )
+        except Exception as error:
+            logging.exception(
+                "Payment was recorded, but an invite link could not be "
+                "created for user %s (%s)",
+                user_id,
+                type(error).__name__,
+            )
+            result["invite_link"] = None
+        else:
+            result["invite_link"] = invite_link
+        return result
+
+    @staticmethod
+    def _provider_payment_time(payment) -> datetime | None:
+        value = PaymentService.provider_field(payment, "captured_at")
+        if isinstance(value, datetime):
+            return _normalize_payment_time(value)
+        if isinstance(value, str):
+            try:
+                return _normalize_payment_time(
+                    datetime.fromisoformat(value.replace("Z", "+00:00"))
+                )
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _payment_attempt_expired(order: dict) -> bool:
+        try:
+            created_at = datetime.fromisoformat(order["created_at"])
+        except (KeyError, TypeError, ValueError):
+            return True
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        else:
+            created_at = created_at.astimezone(timezone.utc)
+        return datetime.now(timezone.utc) - created_at >= IDEMPOTENCY_KEY_TTL
+
+    @staticmethod
+    def _private_payment_payload(order: dict, return_url: str) -> dict:
+        return {
+            "amount": {
+                "value": f"{Decimal(order['amount_rub']):.2f}",
+                "currency": "RUB",
+            },
+            "payment_method_data": {"type": "sbp"},
+            "confirmation": {
+                "type": "redirect",
+                "return_url": return_url,
+            },
+            "capture": True,
+            "description": f"Подписка «{order['tariff_name_ru']}»",
+            "metadata": {
+                "order_id": order["order_id"],
+                "user_id": str(order["user_id"]),
+                "tariff_id": str(order["tariff_id"]),
+                "product_type": "private_subscription",
+            },
+        }
+
+    @staticmethod
+    def _private_payment_matches(
+        payment,
+        order: dict,
+        expected_payment_id: str,
+    ) -> bool:
+        field = PaymentService.provider_field
+        metadata = field(payment, "metadata", {}) or {}
+        amount = field(payment, "amount")
+        amount_value = field(amount, "value")
+        currency = field(amount, "currency")
+        try:
+            actual_amount = Decimal(str(amount_value))
+            expected_amount = Decimal(str(order["amount_rub"]))
+            valid_amount = (
+                actual_amount.is_finite() and actual_amount == expected_amount
+            )
+        except (InvalidOperation, TypeError, ValueError):
+            valid_amount = False
+
+        return bool(
+            str(field(payment, "id", "")) == str(expected_payment_id)
+            and str(field(metadata, "order_id", "")) == order["order_id"]
+            and str(field(metadata, "user_id", "")) == str(order["user_id"])
+            and str(field(metadata, "tariff_id", ""))
+            == str(order["tariff_id"])
+            and str(field(metadata, "product_type", ""))
+            == "private_subscription"
+            and currency == "RUB"
+            and valid_amount
+        )
+
+    async def create_yookassa_order(
+        self,
+        bot: Bot,
+        user_id: int,
+        tariff_id: int,
+    ) -> dict:
+        order = await private_storage.create_rub_order(user_id, tariff_id)
+        if order["tariff_id"] != tariff_id:
+            raise PaymentNeedsReview(
+                "A different subscription payment is already in progress"
+            )
+        return await self.check_yookassa_payment(
+            bot,
+            order["order_id"],
+            user_id=user_id,
+        )
+
+    async def check_yookassa_payment(
+        self,
+        bot: Bot,
+        order_id: str,
+        *,
+        user_id: int,
+    ) -> dict:
+        async with self._user_locks[user_id]:
+            order = await private_storage.get_private_order(order_id)
+            if (
+                order is None
+                or order["user_id"] != user_id
+                or order["currency"] != "RUB"
+            ):
+                return {"status": "not_found"}
+            if order["status"] == "paid":
+                result = {
+                    "accepted": True,
+                    "duplicate": True,
+                    "order": order,
+                    "subscription": await private_storage.get_subscription(
+                        user_id
+                    ),
+                }
+                result = await self._attach_access_result(bot, user_id, result)
+                return {"status": "paid", "settlement": result, "order": order}
+            if order["status"] in {"canceled", "review"}:
+                return {"status": order["status"], "order": order}
+
+            if not order["payment_id"]:
+                if order["status"] != "creating":
+                    return {"status": "review", "order": order}
+                if self._payment_attempt_expired(order):
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "review",
+                        "Payment creation idempotency window expired",
+                    )
+                    return {"status": "review", "order": order}
+                await self.payment_gateway.prepare_return_url(bot)
+                payload = self._private_payment_payload(
+                    order,
+                    self.payment_gateway.get_return_url(),
+                )
+                payment = await self.payment_gateway.create_provider_payment(
+                    payload,
+                    order["idempotency_key"],
+                )
+                payment_id = PaymentService.provider_field(payment, "id")
+                if not payment_id:
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "review",
+                        "YooKassa did not return a payment ID",
+                    )
+                    return {"status": "review", "order": order}
+                payment_id = str(payment_id)
+                if not self._private_payment_matches(
+                    payment,
+                    order,
+                    payment_id,
+                ):
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "review",
+                        "YooKassa create response did not match the order",
+                    )
+                    return {"status": "review", "order": order}
+                provider_status = PaymentService.provider_field(
+                    payment,
+                    "status",
+                )
+                if provider_status == "canceled":
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "canceled",
+                    )
+                    return {"status": "canceled", "order": order}
+                if provider_status not in (
+                    *ACTIVE_PROVIDER_STATUSES,
+                    "succeeded",
+                ):
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "review",
+                        f"Unknown YooKassa status: {provider_status!r}",
+                    )
+                    return {"status": "review", "order": order}
+                confirmation = PaymentService.provider_field(
+                    payment,
+                    "confirmation",
+                )
+                confirmation_url = PaymentService.provider_field(
+                    confirmation,
+                    "confirmation_url",
+                )
+                if (
+                    provider_status in ACTIVE_PROVIDER_STATUSES
+                    and not confirmation_url
+                ):
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "review",
+                        "YooKassa did not return a confirmation URL",
+                    )
+                    return {"status": "review", "order": order}
+                bound_status = (
+                    "pending" if provider_status == "succeeded" else provider_status
+                )
+                order = await private_storage.bind_rub_provider_payment(
+                    order_id,
+                    payment_id,
+                    confirmation_url,
+                    bound_status,
+                )
+                if order is None:
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "review",
+                        "YooKassa payment ID is already bound to another order",
+                    )
+                    return {"status": "review"}
+                if provider_status != "succeeded":
+                    return {"status": provider_status, "order": order}
+
+            payment = await self.payment_gateway.get_provider_payment(
+                order["payment_id"]
+            )
+            if not self._private_payment_matches(
+                payment,
+                order,
+                order["payment_id"],
+            ):
+                await private_storage.update_rub_order_status(
+                    order_id,
+                    "review",
+                    "YooKassa payment did not match the stored order",
+                )
+                return {"status": "review", "order": order}
+
+            provider_status = PaymentService.provider_field(payment, "status")
+            if provider_status in ACTIVE_PROVIDER_STATUSES:
+                confirmation = PaymentService.provider_field(
+                    payment,
+                    "confirmation",
+                )
+                confirmation_url = PaymentService.provider_field(
+                    confirmation,
+                    "confirmation_url",
+                ) or order.get("confirmation_url")
+                if not confirmation_url:
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "review",
+                        "YooKassa payment has no confirmation URL",
+                    )
+                    return {"status": "review", "order": order}
+                await private_storage.bind_rub_provider_payment(
+                    order_id,
+                    order["payment_id"],
+                    confirmation_url,
+                    provider_status,
+                )
+                order["confirmation_url"] = confirmation_url
+                order["status"] = provider_status
+                return {"status": provider_status, "order": order}
+            if provider_status == "canceled":
+                await private_storage.update_rub_order_status(
+                    order_id,
+                    "canceled",
+                )
+                order["status"] = "canceled"
+                return {"status": "canceled", "order": order}
+            if provider_status != "succeeded" or (
+                PaymentService.provider_field(payment, "paid") is not True
+            ):
+                await private_storage.update_rub_order_status(
+                    order_id,
+                    "review",
+                    "Succeeded YooKassa payment was not marked paid",
+                )
+                return {"status": "review", "order": order}
+            paid_at = self._provider_payment_time(payment)
+            if paid_at is None:
+                await private_storage.update_rub_order_status(
+                    order_id,
+                    "review",
+                    "YooKassa payment has no valid capture timestamp",
+                )
+                return {"status": "review", "order": order}
+
+            result = await private_storage.settle_yookassa_payment(
+                order_id,
+                user_id=user_id,
+                amount_rub=order["amount_rub"],
+                payment_id=order["payment_id"],
+                paid_at=paid_at,
+            )
+            if not result.get("accepted"):
+                if result.get("reason") in {
+                    "duplicate_payment_id",
+                    "payment_mismatch",
+                }:
+                    await private_storage.update_rub_order_status(
+                        order_id,
+                        "review",
+                        "Verified payment could not be recorded safely",
+                    )
+                return {"status": "review", "order": order, "settlement": result}
+            result = await self._attach_access_result(bot, user_id, result)
+            return {
+                "status": "paid",
+                "order": result["order"],
+                "settlement": result,
+            }
+
+    async def process_open_yookassa_payments(self, bot: Bot) -> int:
+        orders = await private_storage.get_open_rub_orders()
+        settled = 0
+        for order in orders:
+            try:
+                result = await self.check_yookassa_payment(
+                    bot,
+                    order["order_id"],
+                    user_id=order["user_id"],
+                )
+            except Exception:
+                logging.exception(
+                    "Could not reconcile YooKassa private order %s",
+                    order["order_id"],
+                )
+                continue
+            if result.get("status") == "paid":
+                settled += 1
+        return settled
 
     async def create_invite_link(self, bot: Bot, user_id: int) -> str | None:
         async with self._user_locks[user_id]:
@@ -600,6 +958,12 @@ class PrivateSubscriptionService:
                 await self.replay_pending_payments()
             except Exception:
                 logging.exception("Payment recovery cycle failed")
+            try:
+                await self.process_open_yookassa_payments(bot)
+            except Exception:
+                logging.exception(
+                    "YooKassa private payment recovery cycle failed"
+                )
             try:
                 await self.process_due_subscription_reminders(bot)
             except Exception:

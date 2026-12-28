@@ -52,6 +52,9 @@ def tariff_keyboard(
     builder = InlineKeyboardBuilder()
     if not has_lifetime_subscription:
         for tariff in tariffs:
+            price_rub = tariff.get("price_rub")
+            if price_rub is None:
+                continue
             name = tariff["name_ru"] if language == "ru" else tariff["name_en"]
             if tariff.get("is_lifetime"):
                 period = "Бессрочно" if language == "ru" else "Lifetime"
@@ -61,7 +64,7 @@ def tariff_keyboard(
                     if language == "ru"
                     else f"{tariff['duration_days']} days"
                 )
-            button_text = f"{name} · {tariff['price_stars']} ⭐ · {period}"
+            button_text = f"{name} · {format_rubles(price_rub)} · {period}"
             button_text = _truncate_utf16(button_text, 64)
             builder.add(
                 InlineKeyboardButton(
@@ -81,6 +84,35 @@ def tariff_keyboard(
                 callback_data="subscription:get_link",
             )
         )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def format_rubles(amount: int) -> str:
+    return f"{amount:,}".replace(",", "\u202f") + " ₽"
+
+
+def subscription_payment_keyboard(
+    confirmation_url: str,
+    order_id: str,
+    language: str,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.add(
+        InlineKeyboardButton(
+            text="Оплатить на странице ЮKassa"
+            if language == "ru"
+            else "Pay on the YooKassa page",
+            url=confirmation_url,
+            style="success",
+        ),
+        InlineKeyboardButton(
+            text="Проверить оплату"
+            if language == "ru"
+            else "Check payment",
+            callback_data=f"private_payment:check:{order_id}",
+        ),
+    )
     builder.adjust(1)
     return builder.as_markup()
 
@@ -180,7 +212,12 @@ def private_tariffs_keyboard(tariffs: list[dict]) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for tariff in tariffs:
         marker = "✅" if tariff["is_active"] else "⏸"
-        label = f"{marker} {tariff['name_ru']} · {tariff['price_stars']} ⭐"
+        price = (
+            format_rubles(tariff["price_rub"])
+            if tariff.get("price_rub") is not None
+            else "Цена не задана"
+        )
+        label = f"{marker} {tariff['name_ru']} · {price}"
         builder.add(
             InlineKeyboardButton(
                 text=_truncate_utf16(label, 64),
@@ -209,7 +246,7 @@ def private_tariff_editor_keyboard(tariff: dict) -> InlineKeyboardMarkup:
     fields = (
         ("Название RU", "name_ru"),
         ("Название EN", "name_en"),
-        ("Цена в Stars", "price_stars"),
+        ("Цена в ₽", "price_rub"),
         ("Тип / длительность", "term"),
         ("Порядок отображения", "sort_order"),
     )
