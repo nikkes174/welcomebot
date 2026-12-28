@@ -46,6 +46,14 @@ SUBSCRIPTION_REMINDER_TEXT = {
 }
 
 
+def _normalize_payment_time(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 class PrivateChannelUnavailable(RuntimeError):
     """The bot cannot safely issue or revoke channel access right now."""
 
@@ -109,7 +117,9 @@ class PrivateSubscriptionService:
         currency: str,
         total_amount: int,
         payment_charge_id: str,
+        paid_at: datetime | None = None,
     ) -> dict:
+        paid_at = _normalize_payment_time(paid_at)
         event = {
             "order_id": order_id,
             "user_id": user_id,
@@ -117,6 +127,8 @@ class PrivateSubscriptionService:
             "total_amount": total_amount,
             "payment_charge_id": payment_charge_id,
         }
+        if paid_at is not None:
+            event["paid_at"] = paid_at.isoformat()
         async with self._payment_lock:
             await asyncio.to_thread(self._append_payment_event, event)
             result = await self.settle_payment(
@@ -126,6 +138,7 @@ class PrivateSubscriptionService:
                 currency=currency,
                 total_amount=total_amount,
                 payment_charge_id=payment_charge_id,
+                paid_at=paid_at,
             )
             if result.get("accepted") is True:
                 events = await asyncio.to_thread(self._read_payment_events)
@@ -156,6 +169,7 @@ class PrivateSubscriptionService:
             unresolved = []
             for event in events:
                 try:
+                    paid_at_value = event.get("paid_at")
                     async with self._user_locks[event["user_id"]]:
                         result = await private_storage.settle_star_payment(
                             event["order_id"],
@@ -163,6 +177,11 @@ class PrivateSubscriptionService:
                             currency=event["currency"],
                             total_amount=event["total_amount"],
                             payment_charge_id=event["payment_charge_id"],
+                            paid_at=(
+                                datetime.fromisoformat(paid_at_value)
+                                if paid_at_value
+                                else None
+                            ),
                         )
                 except Exception:
                     logging.exception(
@@ -226,7 +245,9 @@ class PrivateSubscriptionService:
         currency: str,
         total_amount: int,
         payment_charge_id: str,
+        paid_at: datetime | None = None,
     ) -> dict:
+        paid_at = _normalize_payment_time(paid_at)
         async with self._user_locks[user_id]:
             result = await private_storage.settle_star_payment(
                 order_id,
@@ -234,6 +255,7 @@ class PrivateSubscriptionService:
                 currency=currency,
                 total_amount=total_amount,
                 payment_charge_id=payment_charge_id,
+                paid_at=paid_at,
             )
             if not result["accepted"]:
                 return result
@@ -377,28 +399,13 @@ class PrivateSubscriptionService:
                     and subscription["expires_at"] is not None
                     else None
                 )
-                on_expiry_day = (
-                    expires_at is not None
-                    and current.astimezone(private_storage.MOSCOW_TZ).date()
-                    == expires_at.astimezone(
-                        private_storage.MOSCOW_TZ
-                    ).date()
-                )
-                last_day_reminder = job["reminder_type"] == "last_day"
-                allow_after_expiry = last_day_reminder and on_expiry_day
                 if (
                     subscription is None
-                    or (
-                        subscription["status"] != "active"
-                        and not (
-                            subscription["status"] == "expired"
-                            and allow_after_expiry
-                        )
-                    )
+                    or subscription["status"] != "active"
                     or subscription["is_lifetime"]
                     or expires_at is None
                     or subscription["expires_at"] != job["expires_at"]
-                    or (expires_at <= current and not allow_after_expiry)
+                    or expires_at <= current
                 ):
                     await private_storage.skip_subscription_reminder(
                         user_id,
@@ -418,30 +425,21 @@ class PrivateSubscriptionService:
                         "Reminder was scheduled after its delivery time",
                     )
                     continue
-                scheduled_at = datetime.fromisoformat(job["scheduled_at"])
-                delivery_grace = timedelta(
-                    seconds=max(1, self.interval_seconds * 2)
-                )
-                if (
-                    job["attempts"] == 0
-                    and current > scheduled_at + delivery_grace
-                ):
-                    await private_storage.skip_subscription_reminder(
-                        user_id,
-                        job["expires_at"],
-                        job["reminder_type"],
-                        "Reminder delivery time was missed",
+                if job["reminder_type"] == "day_before":
+                    next_reminder_at = (
+                        private_storage.next_subscription_reminder_at(
+                            job["expires_at"],
+                            job["reminder_type"],
+                        )
                     )
-                    continue
-                first_reminder_at = (
-                    datetime.fromisoformat(job["expires_at"])
-                    - timedelta(hours=24)
-                )
-                if (
-                    job["reminder_type"] == "last_day"
-                    and first_reminder_at > current
-                ):
-                    continue
+                    if next_reminder_at is None or current >= next_reminder_at:
+                        await private_storage.skip_subscription_reminder(
+                            user_id,
+                            job["expires_at"],
+                            job["reminder_type"],
+                            "Next reminder time has passed",
+                        )
+                        continue
 
                 claimed = await private_storage.claim_subscription_reminder(
                     user_id,

@@ -440,6 +440,7 @@ async def successful_payment(message: types.Message) -> None:
             currency=payment.currency,
             total_amount=payment.total_amount,
             payment_charge_id=payment.telegram_payment_charge_id,
+            paid_at=message.date,
         )
     except Exception:
         logging.exception(

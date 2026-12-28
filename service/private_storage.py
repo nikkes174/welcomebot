@@ -77,6 +77,13 @@ def _subscription_reminder_schedule(
 ) -> tuple[tuple[str, datetime], ...]:
     deadline = _parse_timestamp(expires_at)
     expiry_local = deadline.astimezone(MOSCOW_TZ)
+    last_day_at = datetime.combine(
+        expiry_local.date(),
+        time(hour=9),
+        MOSCOW_TZ,
+    )
+    if deadline < last_day_at:
+        last_day_at = deadline - timedelta(hours=1)
     return (
         (
             "day_before",
@@ -84,9 +91,20 @@ def _subscription_reminder_schedule(
         ),
         (
             "last_day",
-            datetime.combine(expiry_local.date(), time(hour=9), MOSCOW_TZ),
+            last_day_at,
         ),
     )
+
+
+def next_subscription_reminder_at(
+    expires_at: str,
+    reminder_type: str,
+) -> datetime | None:
+    schedule = _subscription_reminder_schedule(expires_at)
+    for index, (scheduled_type, _) in enumerate(schedule):
+        if scheduled_type == reminder_type and index + 1 < len(schedule):
+            return schedule[index + 1][1]
+    return None
 
 
 def _schedule_subscription_reminders(
@@ -1019,6 +1037,13 @@ async def validate_pre_checkout(
             FROM private_orders o
             LEFT JOIN private_users u ON u.user_id = o.user_id
             WHERE o.order_id = ?
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM private_subscriptions s
+                  WHERE s.user_id = o.user_id
+                    AND s.status = 'active'
+                    AND s.is_lifetime = 1
+              )
             """,
             (order_id,),
         ).fetchone()
@@ -1334,12 +1359,8 @@ async def mark_subscription_expired(
                     updated_at = ?
                 WHERE user_id = ? AND expires_at = ?
                   AND status IN ('pending', 'sending')
-                  AND (
-                      reminder_type = 'day_before'
-                      OR scheduled_at <= ?
-                  )
                 """,
-                (now, user_id, expected_expires_at, expected_expires_at),
+                (now, user_id, expected_expires_at),
             )
         connection.commit()
         return cursor.rowcount == 1
