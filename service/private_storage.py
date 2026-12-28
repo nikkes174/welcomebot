@@ -82,7 +82,7 @@ def _subscription_reminder_schedule(
         time(hour=9),
         MOSCOW_TZ,
     )
-    if deadline < last_day_at:
+    if deadline <= last_day_at:
         last_day_at = deadline - timedelta(hours=1)
     return (
         (

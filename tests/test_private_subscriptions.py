@@ -1036,6 +1036,14 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_early_expiry_reminder_is_sent_one_hour_before_end(self):
+        exact_nine_expiry = datetime(2026, 4, 2, 6, tzinfo=timezone.utc)
+        self.assertEqual(
+            private_storage._subscription_reminder_schedule(
+                exact_nine_expiry.isoformat()
+            )[1][1],
+            datetime(2026, 4, 2, 5, tzinfo=timezone.utc),
+        )
+
         user_id = await self._ready_user()
         tariff = await private_storage.create_tariff("Day", "Day", 70, 1)
         order = await self._order(user_id, tariff)
