@@ -259,6 +259,10 @@ class PrivateSubscriptionService:
                 raise PrivateChannelUnavailable(
                     "Configured Telegram chat is not a channel"
                 )
+            if getattr(channel, "username", None):
+                raise PrivateChannelUnavailable(
+                    "Configured Telegram channel must be private"
+                )
             me = await bot.get_me()
             member = await bot.get_chat_member(PRIVATE_CHANNEL_ID, me.id)
         except PrivateChannelUnavailable:
@@ -930,7 +934,71 @@ class PrivateSubscriptionService:
         if expires_at is not None:
             invite_options["expire_date"] = datetime.fromisoformat(expires_at)
         invite = await bot.create_chat_invite_link(**invite_options)
-        return invite.invite_link
+        invite_link = invite.invite_link
+        try:
+            await private_storage.save_subscription_invite_link(
+                user_id,
+                invite_link,
+                expires_at,
+            )
+        except Exception:
+            try:
+                await bot.revoke_chat_invite_link(
+                    chat_id=PRIVATE_CHANNEL_ID,
+                    invite_link=invite_link,
+                )
+            except Exception:
+                logging.exception(
+                    "Could not revoke an unpersisted invite link for user %s",
+                    user_id,
+                )
+            raise
+        return invite_link
+
+    async def revoke_subscription_invite_link(
+        self,
+        bot: Bot,
+        user_id: int,
+        invite_link: str,
+    ) -> None:
+        async with self._user_locks[user_id]:
+            storage_error = None
+            marked_revoked = False
+            try:
+                marked_revoked = (
+                    await private_storage.mark_subscription_invite_link_revoked(
+                        user_id,
+                        invite_link,
+                    )
+                )
+            except Exception as error:
+                storage_error = error
+
+            if not marked_revoked and storage_error is None:
+                return
+            if PRIVATE_CHANNEL_ID is None:
+                logging.error(
+                    "Cannot revoke a consumed invite link for user %s: "
+                    "PRIVATE_CHANNEL_ID is not configured",
+                    user_id,
+                )
+            else:
+                try:
+                    await bot.revoke_chat_invite_link(
+                        chat_id=PRIVATE_CHANNEL_ID,
+                        invite_link=invite_link,
+                    )
+                    await private_storage.mark_subscription_invite_link_provider_revoked(
+                        user_id,
+                        invite_link,
+                    )
+                except Exception:
+                    logging.exception(
+                        "Could not revoke a consumed invite link for user %s",
+                        user_id,
+                    )
+            if storage_error is not None:
+                raise storage_error
 
     async def expire_due_subscriptions(self, bot: Bot) -> int:
         if PRIVATE_CHANNEL_ID is None:

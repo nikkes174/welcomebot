@@ -644,6 +644,18 @@ async def initialize_private_storage() -> None:
             CREATE INDEX IF NOT EXISTS ix_private_subscriptions_expiry
             ON private_subscriptions(status, expires_at);
 
+            CREATE TABLE IF NOT EXISTS private_subscription_invite_links (
+                invite_link TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL
+                    REFERENCES private_users(user_id),
+                expires_at TEXT,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT,
+                provider_revoked_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS ix_private_subscription_invites_user
+            ON private_subscription_invite_links(user_id, created_at DESC);
+
             CREATE TABLE IF NOT EXISTS private_subscription_reminders (
                 user_id INTEGER NOT NULL,
                 expires_at TEXT NOT NULL,
@@ -717,6 +729,19 @@ async def initialize_private_storage() -> None:
                         f"ALTER TABLE private_tariffs ADD COLUMN {column} TEXT"
                     )
             _migrate_payment_provider_schema(connection)
+            invite_link_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(private_subscription_invite_links)"
+                ).fetchall()
+            }
+            if "provider_revoked_at" not in invite_link_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE private_subscription_invite_links
+                    ADD COLUMN provider_revoked_at TEXT
+                    """
+                )
             migration = connection.execute(
                 """
                 SELECT setting_value FROM private_settings
@@ -2021,6 +2046,129 @@ async def has_valid_subscription(user_id: int) -> bool:
         return row is not None
 
     return await asyncio.to_thread(_with_connection, operation)
+
+
+async def save_subscription_invite_link(
+    user_id: int,
+    invite_link: str,
+    expires_at: str | None,
+) -> None:
+    if not invite_link:
+        raise ValueError("Invite link must be non-empty")
+    created_at = _timestamp()
+    await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            INSERT INTO private_subscription_invite_links (
+                invite_link, user_id, expires_at, created_at
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (invite_link, user_id, expires_at, created_at),
+        ),
+    )
+
+
+async def can_use_subscription_invite_link(
+    user_id: int,
+    invite_link: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    if not invite_link:
+        return False
+    current_time = _as_utc(now or _now())
+
+    def operation(connection: sqlite3.Connection) -> bool:
+        row = connection.execute(
+            """
+            SELECT links.user_id AS invite_user_id,
+                   links.expires_at AS invite_expires_at,
+                   links.revoked_at,
+                   users.age_confirmed_at,
+                   subscriptions.status AS subscription_status,
+                   subscriptions.expires_at AS subscription_expires_at,
+                   subscriptions.is_lifetime
+            FROM private_subscription_invite_links AS links
+            LEFT JOIN private_users AS users
+              ON users.user_id = links.user_id
+            LEFT JOIN private_subscriptions AS subscriptions
+              ON subscriptions.user_id = links.user_id
+            WHERE links.invite_link = ?
+            """,
+            (invite_link,),
+        ).fetchone()
+        if (
+            row is None
+            or row["invite_user_id"] != user_id
+            or row["revoked_at"] is not None
+            or row["age_confirmed_at"] is None
+            or row["subscription_status"] != "active"
+        ):
+            return False
+
+        is_lifetime = bool(row["is_lifetime"])
+        subscription_expires_at = row["subscription_expires_at"]
+        if is_lifetime:
+            if subscription_expires_at is not None:
+                return False
+        else:
+            if subscription_expires_at is None:
+                return False
+            try:
+                if _parse_timestamp(subscription_expires_at) <= current_time:
+                    return False
+            except (TypeError, ValueError):
+                return False
+
+        invite_expires_at = row["invite_expires_at"]
+        if invite_expires_at is not None:
+            try:
+                if _parse_timestamp(invite_expires_at) <= current_time:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def mark_subscription_invite_link_revoked(
+    user_id: int,
+    invite_link: str,
+) -> bool:
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_subscription_invite_links
+            SET revoked_at = COALESCE(revoked_at, ?)
+            WHERE invite_link = ? AND user_id = ?
+              AND provider_revoked_at IS NULL
+            """,
+            (_timestamp(), invite_link, user_id),
+        ).rowcount
+        == 1,
+    )
+
+
+async def mark_subscription_invite_link_provider_revoked(
+    user_id: int,
+    invite_link: str,
+) -> bool:
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_subscription_invite_links
+            SET provider_revoked_at = COALESCE(provider_revoked_at, ?)
+            WHERE invite_link = ? AND user_id = ?
+            """,
+            (_timestamp(), invite_link, user_id),
+        ).rowcount
+        == 1,
+    )
 
 
 async def get_due_subscriptions(

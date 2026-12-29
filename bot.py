@@ -69,7 +69,7 @@ async def main() -> None:
 
     try:
         allowed_updates = set(dispatcher.resolve_used_update_types())
-        allowed_updates.add("chat_join_request")
+        allowed_updates.update({"chat_join_request", "chat_member"})
         await dispatcher.start_polling(
             bot,
             allowed_updates=sorted(allowed_updates),

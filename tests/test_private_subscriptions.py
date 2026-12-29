@@ -1655,7 +1655,12 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         bot = SimpleNamespace(
             unban_chat_member=AsyncMock(),
             create_chat_invite_link=AsyncMock(
-                return_value=SimpleNamespace(invite_link="https://t.me/+lifetime")
+                side_effect=[
+                    SimpleNamespace(invite_link="https://t.me/+lifetime"),
+                    SimpleNamespace(
+                        invite_link="https://t.me/+lifetime-recheck"
+                    ),
+                ]
             ),
         )
         service = PrivateSubscriptionService()
@@ -1673,7 +1678,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 await service.create_invite_link(bot, user_id),
-                "https://t.me/+lifetime",
+                "https://t.me/+lifetime-recheck",
             )
 
         subscription = await private_storage.get_subscription(user_id)
@@ -1696,6 +1701,13 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(bot.create_chat_invite_link.await_count, 2)
+        await private_storage.initialize_private_storage()
+        self.assertTrue(
+            await private_storage.can_use_subscription_invite_link(
+                user_id,
+                "https://t.me/+lifetime",
+            )
+        )
         self.assertEqual(
             tariff_keyboard(
                 [lifetime],
@@ -2343,11 +2355,13 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(
             chat=SimpleNamespace(id=channel_id),
             from_user=SimpleNamespace(id=801),
+            invite_link=None,
             approve=AsyncMock(),
             decline=AsyncMock(),
         )
+        bot = SimpleNamespace(revoke_chat_invite_link=AsyncMock())
         with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
-            await join_request.on_join_request(request)
+            await join_request.on_join_request(request, bot)
         request.approve.assert_not_awaited()
         request.decline.assert_awaited_once()
 
@@ -2361,16 +2375,260 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             total_amount=1,
             payment_charge_id="join-paid",
         )
+        invite_link = "https://t.me/+join-paid"
+        subscription = await private_storage.get_subscription(user_id)
+        await private_storage.save_subscription_invite_link(
+            user_id,
+            invite_link,
+            subscription["expires_at"],
+        )
         allowed_request = SimpleNamespace(
             chat=SimpleNamespace(id=channel_id),
             from_user=SimpleNamespace(id=user_id),
+            invite_link=SimpleNamespace(invite_link=invite_link),
             approve=AsyncMock(),
             decline=AsyncMock(),
         )
-        with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
-            await join_request.on_join_request(allowed_request)
+        with (
+            patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id),
+            patch(
+                "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+                channel_id,
+            ),
+        ):
+            await join_request.on_join_request(allowed_request, bot)
+            await join_request.on_chat_member(
+                SimpleNamespace(
+                    chat=SimpleNamespace(id=channel_id),
+                    invite_link=SimpleNamespace(invite_link=invite_link),
+                    new_chat_member=SimpleNamespace(
+                        status="member",
+                        user=SimpleNamespace(id=user_id),
+                    ),
+                ),
+                bot,
+            )
         allowed_request.approve.assert_awaited_once()
         allowed_request.decline.assert_not_awaited()
+        bot.revoke_chat_invite_link.assert_awaited_once_with(
+            chat_id=channel_id,
+            invite_link=invite_link,
+        )
+        self.assertFalse(
+            await private_storage.can_use_subscription_invite_link(
+                user_id,
+                invite_link,
+            )
+        )
+
+        with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
+            await join_request.on_join_request(allowed_request, bot)
+        allowed_request.approve.assert_awaited_once()
+        allowed_request.decline.assert_awaited_once()
+
+    async def test_forwarded_personal_invite_is_declined_for_another_user(self):
+        channel_id = -1009876543210
+        owner_id = await self._ready_user(803)
+        other_user_id = await self._ready_user(804)
+        tariff = await private_storage.create_tariff("Месяц", "Month", 10, 30)
+        order = await self._order(owner_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=owner_id,
+            currency="XTR",
+            total_amount=10,
+            payment_charge_id="forwarded-link-paid",
+        )
+        subscription = await private_storage.get_subscription(owner_id)
+        invite_link = "https://t.me/+owner-only"
+        await private_storage.save_subscription_invite_link(
+            owner_id,
+            invite_link,
+            subscription["expires_at"],
+        )
+        event = SimpleNamespace(
+            chat=SimpleNamespace(id=channel_id),
+            from_user=SimpleNamespace(id=other_user_id),
+            invite_link=SimpleNamespace(invite_link=invite_link),
+            approve=AsyncMock(),
+            decline=AsyncMock(),
+        )
+
+        with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
+            await join_request.on_join_request(
+                event,
+                SimpleNamespace(revoke_chat_invite_link=AsyncMock()),
+            )
+
+        event.approve.assert_not_awaited()
+        event.decline.assert_awaited_once()
+
+    async def test_expired_subscription_cannot_use_invite_at_deadline(self):
+        channel_id = -1009876543210
+        user_id = await self._ready_user(805)
+        tariff = await private_storage.create_tariff("День", "Day", 1, 1)
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=1,
+            payment_charge_id="expired-invite-paid",
+            paid_at=datetime.now(timezone.utc) - timedelta(days=2),
+        )
+        subscription = await private_storage.get_subscription(user_id)
+        invite_link = "https://t.me/+expired-invite"
+        await private_storage.save_subscription_invite_link(
+            user_id,
+            invite_link,
+            subscription["expires_at"],
+        )
+        deadline = datetime.fromisoformat(subscription["expires_at"])
+        self.assertFalse(
+            await private_storage.can_use_subscription_invite_link(
+                user_id,
+                invite_link,
+                now=deadline,
+            )
+        )
+        bot = SimpleNamespace(
+            ban_chat_member=AsyncMock(),
+            revoke_chat_invite_link=AsyncMock(),
+        )
+        event = SimpleNamespace(
+            chat=SimpleNamespace(id=channel_id),
+            from_user=SimpleNamespace(id=user_id),
+            invite_link=SimpleNamespace(invite_link=invite_link),
+            approve=AsyncMock(),
+            decline=AsyncMock(),
+        )
+
+        with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
+            await join_request.on_join_request(event, bot)
+            await join_request.on_chat_member(
+                SimpleNamespace(
+                    chat=SimpleNamespace(id=channel_id),
+                    new_chat_member=SimpleNamespace(
+                        status="member",
+                        user=SimpleNamespace(id=user_id),
+                    ),
+                ),
+                bot,
+            )
+
+        event.approve.assert_not_awaited()
+        event.decline.assert_awaited_once()
+        bot.ban_chat_member.assert_awaited_once_with(
+            chat_id=channel_id,
+            user_id=user_id,
+        )
+
+    async def test_lifetime_subscription_allows_personal_join_request(self):
+        channel_id = -1009876543210
+        user_id = await self._ready_user(806)
+        tariff = await private_storage.create_tariff(
+            "Бессрочно",
+            "Lifetime",
+            700,
+            None,
+            is_lifetime=True,
+        )
+        order = await self._order(user_id, tariff)
+        await private_storage.settle_star_payment(
+            order["order_id"],
+            user_id=user_id,
+            currency="XTR",
+            total_amount=700,
+            payment_charge_id="lifetime-invite-paid",
+        )
+        invite_link = "https://t.me/+lifetime-owner"
+        await private_storage.save_subscription_invite_link(
+            user_id,
+            invite_link,
+            None,
+        )
+        event = SimpleNamespace(
+            chat=SimpleNamespace(id=channel_id),
+            from_user=SimpleNamespace(id=user_id),
+            invite_link=SimpleNamespace(invite_link=invite_link),
+            approve=AsyncMock(),
+            decline=AsyncMock(),
+        )
+        bot = SimpleNamespace(revoke_chat_invite_link=AsyncMock())
+
+        with (
+            patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id),
+            patch(
+                "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+                channel_id,
+            ),
+        ):
+            await join_request.on_join_request(event, bot)
+
+        event.approve.assert_awaited_once()
+        event.decline.assert_not_awaited()
+        bot.revoke_chat_invite_link.assert_awaited_once_with(
+            chat_id=channel_id,
+            invite_link=invite_link,
+        )
+
+    async def test_chat_member_guard_removes_bypass_and_preserves_paid_member(
+        self,
+    ):
+        channel_id = -1009876543210
+        unpaid_user_id = await self._ready_user(807)
+        bot = SimpleNamespace(ban_chat_member=AsyncMock())
+        unpaid_member_event = SimpleNamespace(
+            chat=SimpleNamespace(id=channel_id),
+            new_chat_member=SimpleNamespace(
+                status="member",
+                user=SimpleNamespace(id=unpaid_user_id),
+            ),
+        )
+
+        with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
+            await join_request.on_chat_member(unpaid_member_event, bot)
+
+        bot.ban_chat_member.assert_awaited_once_with(
+            chat_id=channel_id,
+            user_id=unpaid_user_id,
+        )
+
+        lifetime_user_id = await self._ready_user(808)
+        lifetime = await private_storage.create_tariff(
+            "Бессрочно",
+            "Lifetime",
+            700,
+            None,
+            is_lifetime=True,
+        )
+        lifetime_order = await self._order(lifetime_user_id, lifetime)
+        await private_storage.settle_star_payment(
+            lifetime_order["order_id"],
+            user_id=lifetime_user_id,
+            currency="XTR",
+            total_amount=700,
+            payment_charge_id="lifetime-member-paid",
+        )
+        paid_member_event = SimpleNamespace(
+            chat=SimpleNamespace(id=channel_id),
+            new_chat_member=SimpleNamespace(
+                status="member",
+                user=SimpleNamespace(id=lifetime_user_id),
+            ),
+        )
+        admin_member_event = SimpleNamespace(
+            chat=SimpleNamespace(id=channel_id),
+            new_chat_member=SimpleNamespace(
+                status="administrator",
+                user=SimpleNamespace(id=809),
+            ),
+        )
+        with patch.object(join_request, "PRIVATE_CHANNEL_ID", channel_id):
+            await join_request.on_chat_member(paid_member_event, bot)
+            await join_request.on_chat_member(admin_member_event, bot)
+
+        bot.ban_chat_member.assert_awaited_once()
 
     async def test_expiry_worker_removes_and_persists_expired_subscription(self):
         user_id = await self._ready_user(901)
@@ -2475,6 +2733,13 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             bot.create_chat_invite_link.await_args.kwargs["creates_join_request"]
         )
         bot.unban_chat_member.assert_awaited_once()
+        await private_storage.initialize_private_storage()
+        self.assertTrue(
+            await private_storage.can_use_subscription_invite_link(
+                user_id,
+                result["invite_link"],
+            )
+        )
 
     async def test_channel_access_health_check_requires_usable_admin_rights(self):
         service = PrivateSubscriptionService()
@@ -2494,9 +2759,18 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             -1001234567890,
         ):
             await service.check_channel_access(bot)
+            bot.get_chat.return_value.username = "public_channel"
+            with self.assertRaises(PrivateChannelUnavailable):
+                await service.check_channel_access(bot)
+            bot.get_chat.return_value.username = None
             bot.get_chat_member.return_value.can_invite_users = False
             with self.assertRaises(PrivateChannelUnavailable):
                 await service.check_channel_access(bot)
+            bot.get_chat_member.return_value.can_invite_users = True
+            bot.get_chat_member.return_value.can_restrict_members = False
+            with self.assertRaises(PrivateChannelUnavailable):
+                await service.check_channel_access(bot)
+            bot.get_chat_member.return_value.can_restrict_members = True
             bot.get_chat_member.return_value.status = "member"
             with self.assertRaises(PrivateChannelUnavailable):
                 await service.check_channel_access(bot)
