@@ -99,7 +99,7 @@ def subscription_payment_keyboard(
     builder = InlineKeyboardBuilder()
     builder.add(
         InlineKeyboardButton(
-            text="Оплатить на странице ЮKassa"
+            text="Оплатить"
             if language == "ru"
             else "Pay on the YooKassa page",
             url=confirmation_url,
