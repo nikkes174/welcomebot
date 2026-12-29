@@ -12,6 +12,7 @@ from handlers import join_request
 from handlers import private_admin
 from handlers import private_user
 from keyboards_private import (
+    access_link_keyboard,
     age_confirmation_keyboard,
     language_keyboard,
     private_admin_list_keyboard,
@@ -211,11 +212,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(english_button.icon_custom_emoji_id, "en-premium-id")
         self.assertEqual(russian_button.style, "success")
         self.assertIn("499", russian_button.text)
-        with_link = tariff_keyboard([], "en", has_active_subscription=True)
-        self.assertEqual(
-            with_link.inline_keyboard[0][0].callback_data,
-            "subscription:get_link",
-        )
+        self.assertEqual(tariff_keyboard([], "en").inline_keyboard, [])
         renewal_button = subscription_renewal_keyboard("ru").inline_keyboard[0][0]
         self.assertEqual(renewal_button.text, "Продлить подписку")
         self.assertEqual(renewal_button.callback_data, "subscription:renew")
@@ -223,6 +220,42 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             subscription_renewal_keyboard("en").inline_keyboard[0][0].text,
             "Renew subscription",
+        )
+        self.assertEqual(
+            [
+                button.text
+                for row in access_link_keyboard(
+                    "https://t.me/+paid",
+                    "ru",
+                ).inline_keyboard
+                for button in row
+            ],
+            ["Вступить в канал"],
+        )
+        self.assertEqual(
+            access_link_keyboard(
+                "https://t.me/+paid",
+                "ru",
+            ).inline_keyboard[0][0].url,
+            "https://t.me/+paid",
+        )
+        self.assertEqual(
+            [
+                button.text
+                for row in access_link_keyboard(
+                    "https://t.me/+paid",
+                    "en",
+                ).inline_keyboard
+                for button in row
+            ],
+            ["Join the channel"],
+        )
+        self.assertEqual(
+            access_link_keyboard(
+                "https://t.me/+paid",
+                "en",
+            ).inline_keyboard[0][0].url,
+            "https://t.me/+paid",
         )
 
     async def test_admin_authorization_is_required_for_private_panel(self):
@@ -910,9 +943,10 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 sent_markup.inline_keyboard[0][0].url,
                 "https://t.me/+paid",
             )
+            self.assertEqual(len(sent_markup.inline_keyboard), 1)
             self.assertEqual(
-                sent_markup.inline_keyboard[1][0].callback_data,
-                "subscription:get_link",
+                sent_markup.inline_keyboard[0][0].text,
+                "Вступить в канал",
             )
             self.assertEqual(
                 (await private_storage.get_subscription(user_id))["expires_at"],
@@ -1419,6 +1453,52 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             payment_charge_id="paid-charge",
             paid_at=paid_at,
         )
+        reply_markup = message.answer.await_args.kwargs["reply_markup"]
+        self.assertEqual(len(reply_markup.inline_keyboard), 1)
+        invite_button = reply_markup.inline_keyboard[0][0]
+        self.assertEqual(invite_button.url, "https://t.me/+paid")
+        self.assertEqual(invite_button.text, "Join the channel")
+
+    async def test_successful_payment_link_failure_has_no_retry_button(self):
+        user_id = await self._ready_user(32, "en")
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            successful_payment=SimpleNamespace(
+                invoice_payload="paid-order",
+                currency="XTR",
+                total_amount=42,
+                telegram_payment_charge_id="paid-charge",
+            ),
+            date=datetime(2026, 12, 28, 10, 15, tzinfo=timezone.utc),
+            bot=SimpleNamespace(),
+            answer=AsyncMock(),
+        )
+        result = {
+            "accepted": True,
+            "duplicate": False,
+            "subscription": {
+                "is_lifetime": False,
+                "expires_at": "2027-01-01T10:15:00+00:00",
+            },
+            "invite_link": None,
+        }
+
+        with patch.object(
+            private_user.private_subscription_service,
+            "process_successful_payment",
+            new=AsyncMock(return_value=result),
+        ):
+            await private_user.successful_payment(message)
+
+        message.answer.assert_awaited_once()
+        self.assertNotIn(
+            "reply_markup",
+            message.answer.await_args.kwargs,
+        )
+        self.assertIn(
+            "contact the administrator",
+            message.answer.await_args.args[0],
+        )
 
     async def test_tariff_edit_delete_preserve_order_snapshot_and_history(self):
         user_id = await self._ready_user()
@@ -1712,10 +1792,9 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             tariff_keyboard(
                 [lifetime],
                 "ru",
-                has_active_subscription=True,
                 has_lifetime_subscription=True,
-            ).inline_keyboard[0][0].callback_data,
-            "subscription:get_link",
+            ).inline_keyboard,
+            [],
         )
         temporary = await private_storage.create_tariff(
             "Месяц",
@@ -2942,7 +3021,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         with open(journal_path, encoding="utf-8") as journal:
             self.assertEqual(journal.read(), "")
 
-    async def test_paid_user_gets_invite_action_in_main_menu(self):
+    async def test_paid_user_does_not_get_invite_action_in_tariff_menu(self):
         user_id = await self._ready_user(1401, "en")
         tariff = await private_storage.create_tariff("Month", "Month", 250, 30)
         order = await self._order(user_id, tariff)
@@ -2958,14 +3037,16 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         await private_user._show_format(message, "en", user_id)
 
         keyboard = message.answer.await_args.kwargs["reply_markup"]
-        self.assertIn(
+        callback_data = [
+            button.callback_data
+            for row in keyboard.inline_keyboard
+            for button in row
+        ]
+        self.assertNotIn(
             "subscription:get_link",
-            [
-                button.callback_data
-                for row in keyboard.inline_keyboard
-                for button in row
-            ],
+            callback_data,
         )
+        self.assertEqual(callback_data, [f"tariff:buy:{tariff['tariff_id']}"])
 
     async def test_payment_support_is_localized_and_uses_configured_contact(self):
         await self._ready_user(1501, "en")

@@ -46,7 +46,6 @@ def tariff_keyboard(
     tariffs: list[dict],
     language: str,
     *,
-    has_active_subscription: bool = False,
     has_lifetime_subscription: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
@@ -79,17 +78,6 @@ def tariff_keyboard(
                     style="success",
                 )
             )
-    if has_active_subscription:
-        builder.add(
-            InlineKeyboardButton(
-                text=(
-                    "Получить ссылку на канал"
-                    if language == "ru"
-                    else "Get channel invite link"
-                ),
-                callback_data="subscription:get_link",
-            )
-        )
     builder.adjust(1)
     return builder.as_markup()
 
@@ -124,14 +112,6 @@ def access_link_keyboard(link: str, language: str) -> InlineKeyboardMarkup:
             style="success",
         )
     )
-    builder.add(
-        InlineKeyboardButton(
-            text="Получить ссылку ещё раз"
-            if language == "ru"
-            else "Get another invite link",
-            callback_data="subscription:get_link",
-        )
-    )
     builder.adjust(1)
     return builder.as_markup()
 
@@ -145,17 +125,6 @@ def subscription_renewal_keyboard(language: str) -> InlineKeyboardMarkup:
             else "Renew subscription",
             callback_data="subscription:renew",
             style="success",
-        )
-    )
-    return builder.as_markup()
-
-
-def retry_access_keyboard(language: str) -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    builder.add(
-        InlineKeyboardButton(
-            text="Получить ссылку" if language == "ru" else "Get invite link",
-            callback_data="subscription:get_link",
         )
     )
     return builder.as_markup()

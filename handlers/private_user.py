@@ -12,7 +12,6 @@ from keyboards_private import (
     access_link_keyboard,
     age_confirmation_keyboard,
     language_keyboard,
-    retry_access_keyboard,
     subscription_payment_keyboard,
     tariff_keyboard,
 )
@@ -69,7 +68,7 @@ COPY = {
         "paid_lifetime": PRIVATE_PAYMENT_SUCCESS_COPY["ru"]["paid_lifetime"],
         "paid_link_error": (
             "Оплата подтверждена, но ссылку не удалось подготовить. "
-            "Нажми кнопку ниже, чтобы запросить её ещё раз."
+            "Свяжись с администратором."
         ),
         "payment_unverified": (
             "Не удалось подтвердить этот платёж. Доступ не выдан. "
@@ -123,7 +122,7 @@ COPY = {
         "paid_lifetime": PRIVATE_PAYMENT_SUCCESS_COPY["en"]["paid_lifetime"],
         "paid_link_error": (
             "Payment confirmed, but the invite link could not be prepared. "
-            "Press the button below to request it again."
+            "Please contact the administrator."
         ),
         "payment_unverified": (
             "This payment could not be verified. Access was not granted. "
@@ -182,16 +181,12 @@ async def _show_format(
         active_only=True,
         purchasable_only=True,
     )
-    has_active_subscription = await private_storage.has_valid_subscription(
-        user_id
-    )
     has_lifetime_subscription = await private_storage.has_lifetime_subscription(
         user_id
     )
     keyboard = tariff_keyboard(
         tariffs,
         language,
-        has_active_subscription=has_active_subscription,
         has_lifetime_subscription=has_lifetime_subscription,
     )
     photo_id = await private_storage.get_setting("welcome_photo_file_id")
@@ -202,15 +197,11 @@ async def _show_format(
                 await message.answer_photo(
                     photo=photo_id,
                     caption=caption,
-                    reply_markup=keyboard if has_active_subscription else None,
                 )
             except TelegramAPIError:
                 logging.exception("Could not send the configured welcome photo")
         else:
-            await message.answer(
-                caption,
-                reply_markup=keyboard if has_active_subscription else None,
-            )
+            await message.answer(caption)
         await message.answer(_text(language, "no_tariffs"))
         return
     if photo_id:
@@ -571,7 +562,6 @@ async def successful_payment(message: types.Message) -> None:
         return
     await message.answer(
         _text(language, "paid_link_error"),
-        reply_markup=retry_access_keyboard(language),
     )
 
 
