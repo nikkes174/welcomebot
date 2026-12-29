@@ -635,6 +635,22 @@ async def initialize_private_storage() -> None:
             CREATE INDEX IF NOT EXISTS ix_private_subscription_reminders_due
             ON private_subscription_reminders(status, scheduled_at, retry_at);
 
+            CREATE TABLE IF NOT EXISTS private_payment_notifications (
+                order_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'sending', 'sent')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                claimed_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sent_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS ix_private_payment_notifications_due
+            ON private_payment_notifications(status, next_attempt_at);
+
             CREATE TABLE IF NOT EXISTS private_settings (
                 setting_key TEXT PRIMARY KEY,
                 setting_value TEXT NOT NULL,
@@ -1570,7 +1586,11 @@ async def _settle_private_order(
                 expires_at_text = None
             else:
                 base = now_utc
-                if existing and existing["status"] == "active":
+                if (
+                    existing is not None
+                    and not existing["is_lifetime"]
+                    and existing["expires_at"] is not None
+                ):
                     current_expiry = _parse_timestamp(existing["expires_at"])
                     if current_expiry > now_utc:
                         base = current_expiry
@@ -1643,6 +1663,25 @@ async def _settle_private_order(
                         paid_at_text,
                     )
 
+            if currency == "RUB":
+                connection.execute(
+                    """
+                    INSERT INTO private_payment_notifications (
+                        order_id, user_id, status, attempts, next_attempt_at,
+                        created_at, updated_at
+                    )
+                    VALUES (?, ?, 'pending', 0, ?, ?, ?)
+                    ON CONFLICT(order_id) DO NOTHING
+                    """,
+                    (
+                        order_id,
+                        user_id,
+                        paid_at_text,
+                        paid_at_text,
+                        paid_at_text,
+                    ),
+                )
+
             stored_order = connection.execute(
                 "SELECT * FROM private_orders WHERE order_id = ?",
                 (order_id,),
@@ -1669,6 +1708,117 @@ async def _settle_private_order(
     for key in ("order", "subscription"):
         _with_lifetime_flag(result.get(key))
     return result
+
+
+async def get_due_private_payment_notifications(
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    now = _timestamp()
+    rows = await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            SELECT * FROM private_payment_notifications
+            WHERE status = 'pending' AND next_attempt_at <= ?
+            ORDER BY created_at, order_id
+            LIMIT ?
+            """,
+            (now, max(1, min(limit, 500))),
+        ).fetchall(),
+    )
+    return [_row_dict(row) for row in rows]
+
+
+async def claim_private_payment_notification(
+    order_id: str,
+) -> dict[str, Any] | None:
+    now = _timestamp()
+
+    def operation(connection: sqlite3.Connection):
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            updated = connection.execute(
+                """
+                UPDATE private_payment_notifications
+                SET status = 'sending', attempts = attempts + 1,
+                    claimed_at = ?, updated_at = ?, last_error = NULL
+                WHERE order_id = ? AND status = 'pending'
+                  AND next_attempt_at <= ?
+                """,
+                (now, now, order_id, now),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                return None
+            row = connection.execute(
+                """
+                SELECT * FROM private_payment_notifications
+                WHERE order_id = ?
+                """,
+                (order_id,),
+            ).fetchone()
+            connection.commit()
+            return _row_dict(row)
+        except Exception:
+            connection.rollback()
+            raise
+
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def mark_private_payment_notification_sent(order_id: str) -> bool:
+    now = _timestamp()
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_payment_notifications
+            SET status = 'sent', sent_at = ?, claimed_at = NULL,
+                updated_at = ?, last_error = NULL
+            WHERE order_id = ? AND status = 'sending'
+            """,
+            (now, now, order_id),
+        ).rowcount
+        == 1,
+    )
+
+
+async def defer_private_payment_notification(
+    order_id: str,
+    error: str,
+    retry_after_seconds: int,
+) -> bool:
+    now = _now()
+    retry_at = _timestamp(now + timedelta(seconds=max(0, retry_after_seconds)))
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_payment_notifications
+            SET status = 'pending', next_attempt_at = ?, claimed_at = NULL,
+                updated_at = ?, last_error = ?
+            WHERE order_id = ? AND status = 'sending'
+            """,
+            (retry_at, _timestamp(now), error[:500], order_id),
+        ).rowcount
+        == 1,
+    )
+
+
+async def recover_inflight_private_payment_notifications() -> int:
+    now = _timestamp()
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_payment_notifications
+            SET status = 'pending', claimed_at = NULL, next_attempt_at = ?,
+                updated_at = ?, last_error = 'Recovered after restart'
+            WHERE status = 'sending'
+            """,
+            (now, now),
+        ).rowcount,
+    )
 
 
 async def settle_star_payment(

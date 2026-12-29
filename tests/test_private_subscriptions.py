@@ -634,11 +634,12 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         payment_message = callback.message.answer.await_args
         self.assertIn("YooKassa page", payment_message.args[0])
         markup = payment_message.kwargs["reply_markup"].inline_keyboard
-        self.assertEqual(markup[0][0].url, order["confirmation_url"])
         self.assertEqual(
-            markup[1][0].callback_data,
-            "private_payment:check:rub-order-test",
+            len(markup),
+            1,
         )
+        self.assertEqual(len(markup[0]), 1)
+        self.assertEqual(markup[0][0].url, order["confirmation_url"])
         self.assertIn(
             "42 ₽",
             tariff_keyboard([tariff], "en").inline_keyboard[0][0].text,
@@ -660,6 +661,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             create_chat_invite_link=AsyncMock(
                 return_value=SimpleNamespace(invite_link="https://t.me/+paid")
             ),
+            send_message=AsyncMock(),
         )
 
         with patch(
@@ -690,13 +692,10 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             payment["paid"] = True
             payment["captured_at"] = paid_at.isoformat()
 
-            confirmed = await service.check_yookassa_payment(
-                bot,
-                order["order_id"],
-                user_id=user_id,
+            self.assertEqual(
+                await service.process_open_yookassa_payments(bot),
+                1,
             )
-            self.assertEqual(confirmed["status"], "paid")
-            self.assertTrue(confirmed["settlement"]["accepted"])
             subscription = await private_storage.get_subscription(user_id)
             self.assertEqual(
                 datetime.fromisoformat(subscription["expires_at"]),
@@ -708,6 +707,17 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 user_id=user_id,
             )
             self.assertTrue(duplicate["settlement"]["duplicate"])
+            self.assertEqual(bot.send_message.await_count, 1)
+            self.assertIn("Оплата подтверждена.", bot.send_message.await_args.args[1])
+            sent_markup = bot.send_message.await_args.kwargs["reply_markup"]
+            self.assertEqual(
+                sent_markup.inline_keyboard[0][0].url,
+                "https://t.me/+paid",
+            )
+            self.assertEqual(
+                sent_markup.inline_keyboard[1][0].callback_data,
+                "subscription:get_link",
+            )
             self.assertEqual(
                 (await private_storage.get_subscription(user_id))["expires_at"],
                 subscription["expires_at"],
@@ -866,6 +876,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             create_chat_invite_link=AsyncMock(
                 return_value=SimpleNamespace(invite_link="https://t.me/+recovered")
             ),
+            send_message=AsyncMock(),
         )
         order_result = await first_service.create_yookassa_order(
             bot,
@@ -894,6 +905,67 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             datetime.fromisoformat(subscription["expires_at"]),
             paid_at + timedelta(days=90),
         )
+        bot.send_message.assert_awaited_once()
+
+    async def test_private_payment_notification_is_recovered_after_restart(self):
+        user_id = await self._ready_user(39, "en")
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        provider = MockPrivateYooKassa()
+        service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot")),
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+restarted")
+            ),
+            send_message=AsyncMock(),
+        )
+        order_result = await service.create_yookassa_order(
+            bot,
+            user_id,
+            tariff["tariff_id"],
+        )
+        payment = provider.payments[order_result["order"]["payment_id"]]
+        payment["status"] = "succeeded"
+        payment["paid"] = True
+        payment["captured_at"] = datetime.now(timezone.utc).isoformat()
+        await service.check_yookassa_payment(
+            bot,
+            order_result["order"]["order_id"],
+            user_id=user_id,
+        )
+
+        claimed = await private_storage.claim_private_payment_notification(
+            order_result["order"]["order_id"]
+        )
+        self.assertEqual(claimed["status"], "sending")
+        recovered = (
+            await private_storage.recover_inflight_private_payment_notifications()
+        )
+        restarted_service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001122334455,
+        ):
+            sent = await restarted_service.process_pending_payment_notifications(
+                bot
+            )
+
+        self.assertEqual(recovered, 1)
+        self.assertEqual(sent, 1)
+        bot.send_message.assert_awaited_once()
+        self.assertIn("Payment confirmed.", bot.send_message.await_args.args[1])
+        notification = await private_storage.get_due_private_payment_notifications()
+        self.assertEqual(notification, [])
 
     async def test_successful_payment_passes_message_time_to_settlement(self):
         user_id = await self._ready_user(32, "en")
@@ -1076,6 +1148,83 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             datetime.fromisoformat(renewed["subscription"]["expires_at"]),
             second_paid_at + timedelta(days=10),
         )
+
+    async def test_yookassa_payment_processed_after_expiry_keeps_paid_remaining_time(
+        self,
+    ):
+        user_id = await self._ready_user(40)
+        tariff = await private_storage.create_tariff(
+            "Период",
+            "Period",
+            500,
+            10,
+        )
+        first_paid_at = datetime.now(timezone.utc).replace(
+            microsecond=0
+        ) - timedelta(days=10, hours=1)
+        clock = [first_paid_at - timedelta(minutes=5)]
+        provider = MockPrivateYooKassa()
+        service = PrivateSubscriptionService(
+            payment_gateway=PaymentService(provider=provider)
+        )
+        bot = SimpleNamespace(
+            get_me=AsyncMock(return_value=SimpleNamespace(username="private_bot")),
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+renewed")
+            ),
+            send_message=AsyncMock(),
+        )
+        with patch(
+            "service.private_storage._now",
+            side_effect=lambda: clock[0],
+        ):
+            first_order = await self._order(user_id, tariff)
+            first = await private_storage.settle_star_payment(
+                first_order["order_id"],
+                user_id=user_id,
+                currency="XTR",
+                total_amount=500,
+                payment_charge_id="legacy-expiring-payment",
+                paid_at=first_paid_at,
+            )
+            old_expiry = first["subscription"]["expires_at"]
+            paid_at = datetime.fromisoformat(old_expiry) - timedelta(hours=1)
+            clock[0] = paid_at
+            new_order = await service.create_yookassa_order(
+                bot,
+                user_id,
+                tariff["tariff_id"],
+            )
+            payment = provider.payments[new_order["order"]["payment_id"]]
+            payment["status"] = "succeeded"
+            payment["paid"] = True
+            payment["captured_at"] = paid_at.isoformat()
+
+            clock[0] = datetime.fromisoformat(old_expiry) + timedelta(seconds=1)
+            self.assertTrue(
+                await private_storage.mark_subscription_expired(
+                    user_id,
+                    old_expiry,
+                )
+            )
+            with patch(
+                "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+                -1001122334455,
+            ):
+                self.assertEqual(
+                    await service.process_open_yookassa_payments(bot),
+                    1,
+                )
+
+            subscription = await private_storage.get_subscription(user_id)
+            self.assertEqual(subscription["status"], "active")
+            self.assertEqual(
+                datetime.fromisoformat(subscription["expires_at"]),
+                datetime.fromisoformat(old_expiry) + timedelta(days=10),
+            )
+            self.assertEqual(subscription["paid_at"], paid_at.isoformat())
+            bot.send_message.assert_awaited_once()
 
     async def test_lifetime_access_is_persistent_and_not_renewable(self):
         self.assertEqual(private_admin._parse_tariff_term("30 дней"), (30, False))

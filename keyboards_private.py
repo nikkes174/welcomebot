@@ -94,7 +94,6 @@ def format_rubles(amount: int) -> str:
 
 def subscription_payment_keyboard(
     confirmation_url: str,
-    order_id: str,
     language: str,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
@@ -105,15 +104,8 @@ def subscription_payment_keyboard(
             else "Pay on the YooKassa page",
             url=confirmation_url,
             style="success",
-        ),
-        InlineKeyboardButton(
-            text="Проверить оплату"
-            if language == "ru"
-            else "Check payment",
-            callback_data=f"private_payment:check:{order_id}",
-        ),
+        )
     )
-    builder.adjust(1)
     return builder.as_markup()
 
 

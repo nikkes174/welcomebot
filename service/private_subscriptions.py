@@ -22,7 +22,10 @@ from config import (
     PROTOCOL_DB_PATH,
     SUBSCRIPTION_EXPIRY_INTERVAL_SECONDS,
 )
-from keyboards_private import subscription_renewal_keyboard
+from keyboards_private import (
+    access_link_keyboard,
+    subscription_renewal_keyboard,
+)
 from service import private_storage
 from service.payment import (
     ACTIVE_PROVIDER_STATUSES,
@@ -34,6 +37,16 @@ from service.payment import (
 
 
 MAX_SUBSCRIPTION_REMINDER_ATTEMPTS = 5
+PRIVATE_PAYMENT_SUCCESS_COPY = {
+    "ru": {
+        "paid": "Оплата подтверждена. Доступ активирован до {date}.",
+        "paid_lifetime": "Оплата подтверждена. Бессрочный доступ активирован.",
+    },
+    "en": {
+        "paid": "Payment confirmed. Your access is active until {date}.",
+        "paid_lifetime": "Payment confirmed. Lifetime access activated.",
+    },
+}
 SUBSCRIPTION_REMINDER_TEXT = {
     "ru": {
         "day_before": (
@@ -52,6 +65,22 @@ SUBSCRIPTION_REMINDER_TEXT = {
         ),
     },
 }
+
+
+def private_payment_success_text(
+    subscription: dict,
+    language: str,
+) -> str:
+    selected = language if language in PRIVATE_PAYMENT_SUCCESS_COPY else "ru"
+    copy = PRIVATE_PAYMENT_SUCCESS_COPY[selected]
+    if subscription["is_lifetime"]:
+        return copy["paid_lifetime"]
+    return copy["paid"].format(
+        date=private_storage.format_moscow_datetime(
+            subscription["expires_at"],
+            language=selected,
+        )
+    )
 
 
 def _normalize_payment_time(value: datetime | None) -> datetime | None:
@@ -414,11 +443,21 @@ class PrivateSubscriptionService:
             raise PaymentNeedsReview(
                 "A different subscription payment is already in progress"
             )
-        return await self.check_yookassa_payment(
+        result = await self.check_yookassa_payment(
             bot,
             order["order_id"],
             user_id=user_id,
         )
+        if result.get("status") == "paid":
+            try:
+                await self.process_pending_payment_notifications(bot)
+            except Exception:
+                logging.exception(
+                    "Payment was confirmed, but its notification could not "
+                    "be processed for order %s",
+                    order["order_id"],
+                )
+        return result
 
     async def check_yookassa_payment(
         self,
@@ -436,7 +475,7 @@ class PrivateSubscriptionService:
             ):
                 return {"status": "not_found"}
             if order["status"] == "paid":
-                result = {
+                settlement = {
                     "accepted": True,
                     "duplicate": True,
                     "order": order,
@@ -444,8 +483,11 @@ class PrivateSubscriptionService:
                         user_id
                     ),
                 }
-                result = await self._attach_access_result(bot, user_id, result)
-                return {"status": "paid", "settlement": result, "order": order}
+                return {
+                    "status": "paid",
+                    "settlement": settlement,
+                    "order": order,
+                }
             if order["status"] in {"canceled", "review"}:
                 return {"status": order["status"], "order": order}
 
@@ -629,7 +671,6 @@ class PrivateSubscriptionService:
                         "Verified payment could not be recorded safely",
                     )
                 return {"status": "review", "order": order, "settlement": result}
-            result = await self._attach_access_result(bot, user_id, result)
             return {
                 "status": "paid",
                 "order": result["order"],
@@ -654,7 +695,87 @@ class PrivateSubscriptionService:
                 continue
             if result.get("status") == "paid":
                 settled += 1
+        await self.process_pending_payment_notifications(bot)
         return settled
+
+    async def process_pending_payment_notifications(self, bot: Bot) -> int:
+        notifications = await private_storage.get_due_private_payment_notifications()
+        sent = 0
+        for notification in notifications:
+            order_id = notification["order_id"]
+            claimed = await private_storage.claim_private_payment_notification(
+                order_id
+            )
+            if claimed is None:
+                continue
+            try:
+                subscription = await private_storage.get_subscription(
+                    claimed["user_id"]
+                )
+                if subscription is None:
+                    raise RuntimeError(
+                        "Paid subscription is missing for notification"
+                    )
+                language = await private_storage.get_user_language(
+                    claimed["user_id"]
+                )
+                invite_link = None
+                if await private_storage.has_valid_subscription(
+                    claimed["user_id"]
+                ):
+                    invite_link = await self.create_invite_link(
+                        bot,
+                        claimed["user_id"],
+                    )
+                    if invite_link is None:
+                        raise RuntimeError(
+                            "Active subscription has no invite link"
+                        )
+                reply_markup = (
+                    access_link_keyboard(invite_link, language)
+                    if invite_link
+                    else None
+                )
+                text = private_payment_success_text(subscription, language)
+                await self.payment_gateway._send_with_retries(
+                    lambda: bot.send_message(
+                        claimed["user_id"],
+                        text,
+                        reply_markup=reply_markup,
+                    )
+                )
+                marked = (
+                    await private_storage.mark_private_payment_notification_sent(
+                        order_id
+                    )
+                )
+                if not marked:
+                    raise RuntimeError(
+                        "Notification was sent but its state was not updated"
+                    )
+                sent += 1
+            except Exception as error:
+                retry_after = getattr(error, "retry_after", None)
+                retry_delay = max(1, self.interval_seconds)
+                if retry_after is not None:
+                    try:
+                        retry_delay = max(
+                            retry_delay,
+                            int(float(retry_after)),
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                logging.exception(
+                    "Could not deliver private payment notification for "
+                    "order %s; retry scheduled",
+                    order_id,
+                )
+                await private_storage.defer_private_payment_notification(
+                    order_id,
+                    f"{type(error).__name__}: {error}",
+                    retry_delay,
+                )
+        return sent
 
     async def create_invite_link(self, bot: Bot, user_id: int) -> str | None:
         async with self._user_locks[user_id]:
@@ -945,6 +1066,14 @@ class PrivateSubscriptionService:
                 "Suppressed %s subscription reminder retry/retries after "
                 "restart because delivery outcomes were unknown",
                 unresolved,
+            )
+        recovered_notifications = (
+            await private_storage.recover_inflight_private_payment_notifications()
+        )
+        if recovered_notifications:
+            logging.info(
+                "Recovered %s private payment notification(s) after restart",
+                recovered_notifications,
             )
         self._stop.clear()
         self._worker = asyncio.create_task(

@@ -19,6 +19,7 @@ from keyboards_private import (
 from service import private_storage
 from service.payment import PaymentNeedsReview
 from service.private_subscriptions import (
+    PRIVATE_PAYMENT_SUCCESS_COPY,
     PrivateChannelNotConfigured,
     PrivateChannelUnavailable,
     private_subscription_service,
@@ -65,8 +66,8 @@ COPY = {
             "По вопросам оплаты обратись к администратору бота."
         ),
         "checkout_error": "Счёт недействителен или уже неактуален.",
-        "paid": "Оплата подтверждена. Доступ активирован до {date}.",
-        "paid_lifetime": "Оплата подтверждена. Бессрочный доступ активирован.",
+        "paid": PRIVATE_PAYMENT_SUCCESS_COPY["ru"]["paid"],
+        "paid_lifetime": PRIVATE_PAYMENT_SUCCESS_COPY["ru"]["paid_lifetime"],
         "paid_link_error": (
             "Оплата подтверждена, но ссылку не удалось подготовить. "
             "Нажми кнопку ниже, чтобы запросить её ещё раз."
@@ -119,8 +120,8 @@ COPY = {
             "For payment assistance, contact the bot administrator."
         ),
         "checkout_error": "This invoice is invalid or no longer available.",
-        "paid": "Payment confirmed. Your access is active until {date}.",
-        "paid_lifetime": "Payment confirmed. Lifetime access activated.",
+        "paid": PRIVATE_PAYMENT_SUCCESS_COPY["en"]["paid"],
+        "paid_lifetime": PRIVATE_PAYMENT_SUCCESS_COPY["en"]["paid_lifetime"],
         "paid_link_error": (
             "Payment confirmed, but the invite link could not be prepared. "
             "Press the button below to request it again."
@@ -320,43 +321,6 @@ async def payment_support(message: types.Message) -> None:
     await message.answer(_text(language, key, **values))
 
 
-async def _send_yookassa_payment_result(
-    message: types.Message,
-    language: str,
-    result: dict,
-) -> None:
-    if not result.get("accepted"):
-        await message.answer(_text(language, "payment_unverified"))
-        return
-    if not result.get("access_active"):
-        await message.answer(_text(language, "no_active_access"))
-        return
-    subscription = result["subscription"]
-    paid_text = (
-        _text(language, "paid_lifetime")
-        if subscription["is_lifetime"]
-        else _text(
-            language,
-            "paid",
-            date=private_storage.format_moscow_datetime(
-                subscription["expires_at"],
-                language=language,
-            ),
-        )
-    )
-    invite_link = result.get("invite_link")
-    if invite_link:
-        await message.answer(
-            paid_text,
-            reply_markup=access_link_keyboard(invite_link, language),
-        )
-    else:
-        await message.answer(
-            _text(language, "paid_link_error"),
-            reply_markup=retry_access_keyboard(language),
-        )
-
-
 @router.callback_query(F.data.startswith("tariff:buy:"))
 async def buy_tariff(callback: types.CallbackQuery) -> None:
     allowed, language = await _require_age(callback)
@@ -388,13 +352,7 @@ async def buy_tariff(callback: types.CallbackQuery) -> None:
             tariff_id,
         )
         status = result.get("status")
-        if status == "paid":
-            await _send_yookassa_payment_result(
-                callback.message,
-                language,
-                result.get("settlement", {}),
-            )
-        elif (
+        if (
             status in {"pending", "waiting_for_capture"}
             and result.get("order", {}).get("confirmation_url")
         ):
@@ -403,7 +361,6 @@ async def buy_tariff(callback: types.CallbackQuery) -> None:
                 _text(language, "payment_instruction"),
                 reply_markup=subscription_payment_keyboard(
                     order["confirmation_url"],
-                    order["order_id"],
                     language,
                 ),
             )
@@ -455,10 +412,8 @@ async def check_private_payment(callback: types.CallbackQuery) -> None:
     status = result.get("status")
     if status == "paid":
         await callback.answer()
-        await _send_yookassa_payment_result(
-            callback.message,
-            language,
-            result.get("settlement", {}),
+        await private_subscription_service.process_pending_payment_notifications(
+            callback.bot
         )
     elif status == "canceled":
         await callback.answer(
