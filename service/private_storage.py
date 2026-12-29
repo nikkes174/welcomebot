@@ -1257,6 +1257,16 @@ async def create_rub_order(
             ):
                 raise PermissionError("Lifetime access is already active")
 
+            tariff = connection.execute(
+                """
+                SELECT * FROM private_tariffs
+                WHERE tariff_id = ? AND is_active = 1 AND price_rub IS NOT NULL
+                """,
+                (tariff_id,),
+            ).fetchone()
+            if tariff is None:
+                raise LookupError("Tariff is unavailable or has no RUB price")
+
             existing = connection.execute(
                 """
                 SELECT * FROM private_orders
@@ -1270,18 +1280,18 @@ async def create_rub_order(
                 (user_id,),
             ).fetchone()
             if existing is not None:
+                matches_tariff = (
+                    existing["tariff_id"] == tariff["tariff_id"]
+                    and existing["amount_rub"] == tariff["price_rub"]
+                    and existing["duration_days"] == tariff["duration_days"]
+                    and bool(existing["is_lifetime"])
+                    == bool(tariff["is_lifetime"])
+                )
                 connection.commit()
-                return _row_dict(existing)
-
-            tariff = connection.execute(
-                """
-                SELECT * FROM private_tariffs
-                WHERE tariff_id = ? AND is_active = 1 AND price_rub IS NOT NULL
-                """,
-                (tariff_id,),
-            ).fetchone()
-            if tariff is None:
-                raise LookupError("Tariff is unavailable or has no RUB price")
+                result = _row_dict(existing)
+                if not matches_tariff:
+                    result["_needs_reconciliation"] = True
+                return result
 
             connection.execute(
                 """
@@ -1415,7 +1425,9 @@ async def get_open_rub_orders(limit: int = 100) -> list[dict[str, Any]]:
             """
             SELECT * FROM private_orders
             WHERE currency = 'RUB'
-              AND status IN ('creating', 'pending', 'waiting_for_capture')
+              AND status IN (
+                  'creating', 'pending', 'waiting_for_capture', 'superseded'
+              )
             ORDER BY created_at, order_id
             LIMIT ?
             """,
@@ -1479,6 +1491,7 @@ async def update_rub_order_status(
         "waiting_for_capture",
         "canceled",
         "review",
+        "superseded",
     }:
         raise ValueError("Unsupported private payment status")
     return await asyncio.to_thread(
@@ -1940,7 +1953,13 @@ async def settle_yookassa_payment(
         payment_reference=payment_id,
         amount_column="amount_rub",
         payment_column="payment_id",
-        allowed_statuses=("creating", "pending", "waiting_for_capture"),
+        allowed_statuses=(
+            "creating",
+            "pending",
+            "waiting_for_capture",
+            "review",
+            "superseded",
+        ),
         paid_at=paid_at,
         require_bound_payment=True,
     )

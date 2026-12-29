@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -432,6 +433,113 @@ class PrivateSubscriptionService:
             and valid_amount
         )
 
+    async def _process_paid_order_notifications(
+        self,
+        bot: Bot,
+        order_id: str,
+    ) -> None:
+        try:
+            await self.process_pending_payment_notifications(bot)
+        except Exception:
+            logging.exception(
+                "Payment was confirmed, but its notification could not "
+                "be processed for order %s",
+                order_id,
+            )
+
+    async def _reconcile_stale_yookassa_order(
+        self,
+        bot: Bot,
+        user_id: int,
+        order_id: str,
+    ) -> None:
+        result = await self.check_yookassa_payment(
+            bot,
+            order_id,
+            user_id=user_id,
+            reconcile_review=True,
+        )
+        status = result.get("status")
+        if status == "paid":
+            await self._process_paid_order_notifications(bot, order_id)
+            return
+        if status == "canceled":
+            return
+        if status not in ACTIVE_PROVIDER_STATUSES:
+            raise PaymentNeedsReview(
+                "Старый платёж требует сверки. Новый заказ не создан."
+            )
+
+        stale_order = result.get("order") or await private_storage.get_private_order(
+            order_id
+        )
+        payment_id = stale_order.get("payment_id") if stale_order else None
+        if not payment_id:
+            raise PaymentNeedsReview(
+                "Не удалось безопасно проверить старый платёж. "
+                "Новый заказ не создан."
+            )
+
+        cancel_key = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"private-yookassa-cancel:{order_id}",
+        ).hex
+        try:
+            await self.payment_gateway.cancel_provider_payment(
+                payment_id,
+                cancel_key,
+            )
+        except Exception:
+            logging.warning(
+                "Could not cancel stale YooKassa payment for private order %s; "
+                "checking its provider status",
+                order_id,
+                exc_info=True,
+            )
+
+        result = await self.check_yookassa_payment(
+            bot,
+            order_id,
+            user_id=user_id,
+            reconcile_review=True,
+        )
+        status = result.get("status")
+        if status == "paid":
+            await self._process_paid_order_notifications(bot, order_id)
+            return
+        if status == "canceled":
+            return
+        if status not in ACTIVE_PROVIDER_STATUSES:
+            raise PaymentNeedsReview(
+                "Старый платёж требует сверки. Новый заказ не создан."
+            )
+
+        superseded = await private_storage.update_rub_order_status(
+            order_id,
+            "superseded",
+            "Tariff parameters changed; provider payment remains active",
+        )
+        if superseded:
+            return
+
+        latest = await private_storage.get_private_order(order_id)
+        if latest and latest["status"] == "paid":
+            result = await self.check_yookassa_payment(
+                bot,
+                order_id,
+                user_id=user_id,
+                reconcile_review=True,
+            )
+            if result.get("status") == "paid":
+                await self._process_paid_order_notifications(bot, order_id)
+                return
+        if latest and latest["status"] in {"canceled", "superseded"}:
+            return
+        raise PaymentNeedsReview(
+            "Состояние старого платежа изменилось. "
+            "Повтори выбор тарифа после проверки."
+        )
+
     async def create_yookassa_order(
         self,
         bot: Bot,
@@ -439,6 +547,13 @@ class PrivateSubscriptionService:
         tariff_id: int,
     ) -> dict:
         order = await private_storage.create_rub_order(user_id, tariff_id)
+        while order.pop("_needs_reconciliation", False):
+            await self._reconcile_stale_yookassa_order(
+                bot,
+                user_id,
+                order["order_id"],
+            )
+            order = await private_storage.create_rub_order(user_id, tariff_id)
         if order["tariff_id"] != tariff_id:
             raise PaymentNeedsReview(
                 "A different subscription payment is already in progress"
@@ -449,14 +564,10 @@ class PrivateSubscriptionService:
             user_id=user_id,
         )
         if result.get("status") == "paid":
-            try:
-                await self.process_pending_payment_notifications(bot)
-            except Exception:
-                logging.exception(
-                    "Payment was confirmed, but its notification could not "
-                    "be processed for order %s",
-                    order["order_id"],
-                )
+            await self._process_paid_order_notifications(
+                bot,
+                order["order_id"],
+            )
         return result
 
     async def check_yookassa_payment(
@@ -465,6 +576,7 @@ class PrivateSubscriptionService:
         order_id: str,
         *,
         user_id: int,
+        reconcile_review: bool = False,
     ) -> dict:
         async with self._user_locks[user_id]:
             order = await private_storage.get_private_order(order_id)
@@ -488,7 +600,9 @@ class PrivateSubscriptionService:
                     "settlement": settlement,
                     "order": order,
                 }
-            if order["status"] in {"canceled", "review"}:
+            if order["status"] == "canceled" or (
+                order["status"] == "review" and not reconcile_review
+            ):
                 return {"status": order["status"], "order": order}
 
             if not order["payment_id"]:
@@ -612,19 +726,23 @@ class PrivateSubscriptionService:
                     confirmation,
                     "confirmation_url",
                 ) or order.get("confirmation_url")
-                if not confirmation_url:
+                if not confirmation_url and order["status"] not in {
+                    "review",
+                    "superseded",
+                }:
                     await private_storage.update_rub_order_status(
                         order_id,
                         "review",
                         "YooKassa payment has no confirmation URL",
                     )
                     return {"status": "review", "order": order}
-                await private_storage.bind_rub_provider_payment(
-                    order_id,
-                    order["payment_id"],
-                    confirmation_url,
-                    provider_status,
-                )
+                if order["status"] not in {"review", "superseded"}:
+                    await private_storage.bind_rub_provider_payment(
+                        order_id,
+                        order["payment_id"],
+                        confirmation_url,
+                        provider_status,
+                    )
                 order["confirmation_url"] = confirmation_url
                 order["status"] = provider_status
                 return {"status": provider_status, "order": order}

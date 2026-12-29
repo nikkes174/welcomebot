@@ -411,6 +411,7 @@ class PaymentService:
             sdk_method = {
                 "create_payment": "create",
                 "find_payment": "find_one",
+                "cancel_payment": "cancel",
             }[method_name]
             return getattr(Payment, sdk_method)(*args)
 
@@ -436,6 +437,17 @@ class PaymentService:
 
     async def get_provider_payment(self, payment_id: str):
         return await self._provider_call("find_payment", payment_id)
+
+    async def cancel_provider_payment(
+        self,
+        payment_id: str,
+        idempotency_key: str,
+    ):
+        return await self._provider_call(
+            "cancel_payment",
+            payment_id,
+            idempotency_key,
+        )
 
     @staticmethod
     def provider_field(value, name: str, default=None):
