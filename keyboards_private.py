@@ -66,10 +66,16 @@ def tariff_keyboard(
                 )
             button_text = f"{name} · {format_rubles(price_rub)} · {period}"
             button_text = _truncate_utf16(button_text, 64)
+            custom_emoji_id = tariff.get(
+                "custom_emoji_id_ru"
+                if language == "ru"
+                else "custom_emoji_id_en"
+            )
             builder.add(
                 InlineKeyboardButton(
                     text=button_text,
                     callback_data=f"tariff:buy:{tariff['tariff_id']}",
+                    icon_custom_emoji_id=custom_emoji_id,
                     style="success",
                 )
             )

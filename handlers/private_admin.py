@@ -45,6 +45,10 @@ PAYMENT_STATUS_NAMES = {
 ADMIN_LIST_PAGE_SIZE = 20
 
 
+class _MultipleCustomEmojiError(ValueError):
+    pass
+
+
 def _parse_tariff_term(value: str) -> tuple[int | None, bool] | None:
     normalized = value.strip().casefold()
     if normalized in {"бессрочно", "lifetime", "forever"}:
@@ -57,6 +61,84 @@ def _parse_tariff_term(value: str) -> tuple[int | None, bool] | None:
         }:
             return days, False
     return None
+
+
+def _utf16_index(value: str, offset: int) -> int | None:
+    if offset < 0:
+        return None
+    units = 0
+    for index, character in enumerate(value):
+        if units == offset:
+            return index
+        units += 2 if ord(character) > 0xFFFF else 1
+        if units > offset:
+            return None
+    return len(value) if units == offset else None
+
+
+def _message_lines_with_offsets(value: str) -> list[tuple[str, int]]:
+    lines: list[tuple[str, int]] = []
+    offset = 0
+    for raw_line in value.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        lines.append((line, offset))
+        offset += _utf16_length(raw_line)
+    if not lines and not value:
+        return [("", 0)]
+    return lines
+
+
+def _extract_custom_emoji(
+    value: str,
+    entities: list[types.MessageEntity] | None,
+    *,
+    text_offset: int = 0,
+) -> tuple[str, str | None]:
+    line_end = text_offset + _utf16_length(value)
+    matches = []
+    for entity in entities or []:
+        if getattr(entity, "type", None) != "custom_emoji":
+            continue
+        offset = getattr(entity, "offset", None)
+        length = getattr(entity, "length", None)
+        if (
+            not isinstance(offset, int)
+            or not isinstance(length, int)
+            or length <= 0
+            or offset < text_offset
+            or offset + length > line_end
+        ):
+            continue
+        matches.append((entity, offset, length))
+
+    if len(matches) > 1:
+        raise _MultipleCustomEmojiError(
+            "В названии можно оставить только один кастомный эмодзи."
+        )
+    if not matches:
+        return value.strip(), None
+
+    entity, offset, length = matches[0]
+    custom_emoji_id = getattr(entity, "custom_emoji_id", None)
+    if not custom_emoji_id:
+        raise ValueError(
+            "Не удалось определить кастомный эмодзи. Отправь название ещё раз."
+        )
+    start = _utf16_index(value, offset - text_offset)
+    end = _utf16_index(value, offset + length - text_offset)
+    if start is None or end is None or start >= end:
+        raise ValueError(
+            "Не удалось прочитать кастомный эмодзи. Отправь название ещё раз."
+        )
+    left = value[:start]
+    right = value[end:]
+    if left and right and left[-1] in " \t" and right[0] in " \t":
+        left = left.rstrip(" \t")
+        right = right.lstrip(" \t")
+        cleaned = f"{left} {right}"
+    else:
+        cleaned = f"{left}{right}"
+    return cleaned.strip(), str(custom_emoji_id)
 
 
 def is_admin_private(event) -> bool:
@@ -191,12 +273,33 @@ async def add_tariff_receive(
     if not is_admin_private(message):
         await state.clear()
         return
-    values = (message.text or "").splitlines()
+    line_values = _message_lines_with_offsets(message.text or "")
+    values = [line for line, _ in line_values]
     if len(values) != 4:
         await message.answer(
             "Нужно отправить ровно четыре строки: RU, EN, цена в рублях, "
             "срок (30, 90 или «Бессрочно»)."
         )
+        return
+    try:
+        name_ru, custom_emoji_id_ru = _extract_custom_emoji(
+            values[0],
+            message.entities,
+            text_offset=line_values[0][1],
+        )
+        name_en, custom_emoji_id_en = _extract_custom_emoji(
+            values[1],
+            message.entities,
+            text_offset=line_values[1][1],
+        )
+    except _MultipleCustomEmojiError:
+        await message.answer(
+            "В каждом названии можно оставить только один кастомный эмодзи. "
+            "Отправь данные ещё раз."
+        )
+        return
+    except ValueError as error:
+        await message.answer(f"Некорректное название: {escape(str(error))}")
         return
     try:
         price = int(values[2].strip())
@@ -212,11 +315,13 @@ async def add_tariff_receive(
     days, is_lifetime = term
     try:
         tariff = await private_storage.create_tariff(
-            values[0],
-            values[1],
+            name_ru,
+            name_en,
             price,
             days,
             is_lifetime=is_lifetime,
+            custom_emoji_id_ru=custom_emoji_id_ru,
+            custom_emoji_id_en=custom_emoji_id_en,
         )
     except (ValueError, OverflowError) as error:
         await message.answer(
@@ -296,10 +401,10 @@ async def edit_tariff_receive(
         await state.clear()
         await message.answer("Сессия изменения устарела. Открой тариф заново.")
         return
-    raw_value = (message.text or "").strip()
+    raw_text = message.text or ""
     try:
         if field == "term":
-            term = _parse_tariff_term(raw_value)
+            term = _parse_tariff_term(raw_text.strip())
             if term is None:
                 await message.answer(
                     "Срок должен быть 30, 90 дней или «Бессрочно»."
@@ -321,19 +426,40 @@ async def edit_tariff_receive(
         else:
             if field in {"price_rub", "sort_order"}:
                 try:
-                    value = int(raw_value)
+                    value = int(raw_text.strip())
                 except ValueError:
                     await message.answer(
                         "Для этого поля нужно отправить целое число."
                     )
                     return
+                custom_emoji_id = None
+            elif field in {"name_ru", "name_en"}:
+                value, custom_emoji_id = _extract_custom_emoji(
+                    raw_text,
+                    message.entities,
+                )
             else:
-                value = raw_value
-            changed = await private_storage.update_tariff(
-                tariff_id,
-                field,
-                value,
-            )
+                value = raw_text.strip()
+                custom_emoji_id = None
+            if field in {"name_ru", "name_en"}:
+                changed = await private_storage.update_tariff(
+                    tariff_id,
+                    field,
+                    value,
+                    custom_emoji_id=custom_emoji_id,
+                )
+            else:
+                changed = await private_storage.update_tariff(
+                    tariff_id,
+                    field,
+                    value,
+                )
+    except _MultipleCustomEmojiError:
+        await message.answer(
+            "В названии можно оставить только один кастомный эмодзи. "
+            "Отправь значение ещё раз."
+        )
+        return
     except (ValueError, OverflowError) as error:
         await message.answer(
             f"Некорректное значение: {escape(str(error))}. Отправь другое."

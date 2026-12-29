@@ -182,7 +182,23 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(plans), 2)
         self.assertIn("Week", plans[0][0].text)
         self.assertIn("Month", plans[1][0].text)
+        self.assertIsNone(plans[0][0].icon_custom_emoji_id)
         self.assertEqual(plans[1][0].callback_data, "tariff:buy:8")
+        custom_tariff = {
+            "tariff_id": 9,
+            "name_ru": "План",
+            "name_en": "Plan",
+            "price_rub": 499,
+            "duration_days": 30,
+            "custom_emoji_id_ru": "ru-premium-id",
+            "custom_emoji_id_en": "en-premium-id",
+        }
+        russian_button = tariff_keyboard([custom_tariff], "ru").inline_keyboard[0][0]
+        english_button = tariff_keyboard([custom_tariff], "en").inline_keyboard[0][0]
+        self.assertEqual(russian_button.icon_custom_emoji_id, "ru-premium-id")
+        self.assertEqual(english_button.icon_custom_emoji_id, "en-premium-id")
+        self.assertEqual(russian_button.style, "success")
+        self.assertIn("499", russian_button.text)
         with_link = tariff_keyboard([], "en", has_active_subscription=True)
         self.assertEqual(
             with_link.inline_keyboard[0][0].callback_data,
@@ -405,6 +421,9 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         order = await private_storage.get_star_order("legacy-paid-order")
         subscription = await private_storage.get_subscription(user_id)
         self.assertEqual(tariff["duration_days"], 30)
+        self.assertEqual(tariff["name_ru"], "Старый тариф")
+        self.assertIsNone(tariff["custom_emoji_id_ru"])
+        self.assertIsNone(tariff["custom_emoji_id_en"])
         self.assertFalse(tariff["is_lifetime"])
         self.assertEqual(tariff["price_stars"], 250)
         self.assertIsNone(tariff["price_rub"])
@@ -415,6 +434,171 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(order["is_lifetime"])
         self.assertEqual(subscription["expires_at"], expires_at)
         self.assertFalse(subscription["is_lifetime"])
+
+    async def test_admin_creates_localized_tariff_custom_emojis_using_utf16_offsets(
+        self,
+    ):
+        ru_line = "🌟 ✨ Премиум"
+        en_line = "⭐ 💎 Premium"
+        text = f"{ru_line}\n{en_line}\n500\n30 дней"
+        ru_offset = len("🌟 ".encode("utf-16-le")) // 2
+        en_offset = len(f"{ru_line}\n⭐ ".encode("utf-16-le")) // 2
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=100),
+            chat=SimpleNamespace(type="private"),
+            text=text,
+            entities=[
+                SimpleNamespace(
+                    type="custom_emoji",
+                    offset=ru_offset,
+                    length=1,
+                    custom_emoji_id="ru-custom-id",
+                ),
+                SimpleNamespace(
+                    type="custom_emoji",
+                    offset=en_offset,
+                    length=2,
+                    custom_emoji_id="en-custom-id",
+                ),
+            ],
+            answer=AsyncMock(),
+        )
+        state = SimpleNamespace(clear=AsyncMock())
+
+        with patch.object(private_admin, "ADMINS", [100]):
+            await private_admin.add_tariff_receive(message, state)
+
+        tariff = (await private_storage.list_tariffs())[0]
+        self.assertEqual(tariff["name_ru"], "🌟 Премиум")
+        self.assertEqual(tariff["name_en"], "⭐ Premium")
+        self.assertEqual(tariff["custom_emoji_id_ru"], "ru-custom-id")
+        self.assertEqual(tariff["custom_emoji_id_en"], "en-custom-id")
+        state.clear.assert_awaited_once()
+
+        await private_storage.initialize_private_storage()
+        persisted = await private_storage.get_tariff(tariff["tariff_id"])
+        self.assertEqual(persisted["custom_emoji_id_ru"], "ru-custom-id")
+        self.assertEqual(persisted["custom_emoji_id_en"], "en-custom-id")
+
+    async def test_admin_edit_replaces_then_clears_tariff_custom_emoji(self):
+        tariff = await private_storage.create_tariff(
+            "Старое",
+            "Old",
+            500,
+            30,
+            custom_emoji_id_ru="old-ru-id",
+            custom_emoji_id_en="old-en-id",
+        )
+        replace_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=100),
+            chat=SimpleNamespace(type="private"),
+            text="🚀💎 Новый тариф",
+            entities=[
+                SimpleNamespace(
+                    type="custom_emoji",
+                    offset=2,
+                    length=2,
+                    custom_emoji_id="new-ru-id",
+                )
+            ],
+            answer=AsyncMock(),
+        )
+        replace_state = SimpleNamespace(
+            get_data=AsyncMock(
+                return_value={
+                    "field": "name_ru",
+                    "tariff_id": tariff["tariff_id"],
+                }
+            ),
+            clear=AsyncMock(),
+        )
+        with patch.object(private_admin, "ADMINS", [100]):
+            await private_admin.edit_tariff_receive(
+                replace_message,
+                replace_state,
+            )
+
+        replaced = await private_storage.get_tariff(tariff["tariff_id"])
+        self.assertEqual(replaced["name_ru"], "🚀 Новый тариф")
+        self.assertEqual(replaced["custom_emoji_id_ru"], "new-ru-id")
+        self.assertEqual(replaced["custom_emoji_id_en"], "old-en-id")
+
+        clear_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=100),
+            chat=SimpleNamespace(type="private"),
+            text="🚀 Обычный Unicode",
+            entities=None,
+            answer=AsyncMock(),
+        )
+        clear_state = SimpleNamespace(
+            get_data=AsyncMock(
+                return_value={
+                    "field": "name_ru",
+                    "tariff_id": tariff["tariff_id"],
+                }
+            ),
+            clear=AsyncMock(),
+        )
+        with patch.object(private_admin, "ADMINS", [100]):
+            await private_admin.edit_tariff_receive(clear_message, clear_state)
+
+        cleared = await private_storage.get_tariff(tariff["tariff_id"])
+        self.assertEqual(cleared["name_ru"], "🚀 Обычный Unicode")
+        self.assertIsNone(cleared["custom_emoji_id_ru"])
+        self.assertEqual(cleared["custom_emoji_id_en"], "old-en-id")
+
+        await private_storage.initialize_private_storage()
+        persisted = await private_storage.get_tariff(tariff["tariff_id"])
+        self.assertIsNone(persisted["custom_emoji_id_ru"])
+        self.assertEqual(persisted["custom_emoji_id_en"], "old-en-id")
+
+    async def test_admin_rejects_multiple_custom_emojis_in_one_tariff_name(self):
+        tariff = await private_storage.create_tariff(
+            "План",
+            "Plan",
+            500,
+            30,
+            custom_emoji_id_ru="existing-id",
+        )
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=100),
+            chat=SimpleNamespace(type="private"),
+            text="✨💎 Новый план",
+            entities=[
+                SimpleNamespace(
+                    type="custom_emoji",
+                    offset=0,
+                    length=1,
+                    custom_emoji_id="first-id",
+                ),
+                SimpleNamespace(
+                    type="custom_emoji",
+                    offset=1,
+                    length=2,
+                    custom_emoji_id="second-id",
+                ),
+            ],
+            answer=AsyncMock(),
+        )
+        state = SimpleNamespace(
+            get_data=AsyncMock(
+                return_value={
+                    "field": "name_ru",
+                    "tariff_id": tariff["tariff_id"],
+                }
+            ),
+            clear=AsyncMock(),
+        )
+
+        with patch.object(private_admin, "ADMINS", [100]):
+            await private_admin.edit_tariff_receive(message, state)
+
+        message.answer.assert_awaited_once()
+        self.assertIn("только один", message.answer.await_args.args[0])
+        state.clear.assert_not_awaited()
+        stored = await private_storage.get_tariff(tariff["tariff_id"])
+        self.assertEqual(stored["name_ru"], "План")
+        self.assertEqual(stored["custom_emoji_id_ru"], "existing-id")
 
     async def test_language_callback_leads_to_age_gate_and_confirm_unlocks_format(
         self,

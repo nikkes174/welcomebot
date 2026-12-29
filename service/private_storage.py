@@ -161,12 +161,28 @@ def _migrate_lifetime_schema(connection: sqlite3.Connection) -> None:
     ):
         return
 
+    tariff_columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(private_tariffs)")
+    }
+    custom_emoji_id_ru = (
+        "custom_emoji_id_ru"
+        if "custom_emoji_id_ru" in tariff_columns
+        else "NULL"
+    )
+    custom_emoji_id_en = (
+        "custom_emoji_id_en"
+        if "custom_emoji_id_en" in tariff_columns
+        else "NULL"
+    )
     connection.execute(
         """
         CREATE TABLE private_tariffs_lifetime_new (
             tariff_id INTEGER PRIMARY KEY AUTOINCREMENT,
             name_ru TEXT NOT NULL,
             name_en TEXT NOT NULL,
+            custom_emoji_id_ru TEXT,
+            custom_emoji_id_en TEXT,
             price_stars INTEGER NOT NULL CHECK (price_stars > 0),
             duration_days INTEGER,
             is_lifetime INTEGER NOT NULL DEFAULT 0
@@ -184,13 +200,15 @@ def _migrate_lifetime_schema(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute(
-        """
+        f"""
         INSERT INTO private_tariffs_lifetime_new (
-            tariff_id, name_ru, name_en, price_stars, duration_days,
-            is_lifetime, sort_order, is_active, created_at, updated_at
+            tariff_id, name_ru, name_en, custom_emoji_id_ru,
+            custom_emoji_id_en, price_stars, duration_days, is_lifetime,
+            sort_order, is_active, created_at, updated_at
         )
-        SELECT tariff_id, name_ru, name_en, price_stars, duration_days,
-               0, sort_order, is_active, created_at, updated_at
+        SELECT tariff_id, name_ru, name_en, {custom_emoji_id_ru},
+               {custom_emoji_id_en}, price_stars, duration_days, 0,
+               sort_order, is_active, created_at, updated_at
         FROM private_tariffs
         """
     )
@@ -332,6 +350,16 @@ def _migrate_payment_provider_schema(connection: sqlite3.Connection) -> None:
         row["name"]
         for row in connection.execute("PRAGMA table_info(private_orders)")
     }
+    custom_emoji_id_ru = (
+        "custom_emoji_id_ru"
+        if "custom_emoji_id_ru" in tariff_columns
+        else "NULL"
+    )
+    custom_emoji_id_en = (
+        "custom_emoji_id_en"
+        if "custom_emoji_id_en" in tariff_columns
+        else "NULL"
+    )
     schema_is_current = (
         "price_rub" in tariff_columns
         and {
@@ -372,6 +400,8 @@ def _migrate_payment_provider_schema(connection: sqlite3.Connection) -> None:
             tariff_id INTEGER PRIMARY KEY AUTOINCREMENT,
             name_ru TEXT NOT NULL,
             name_en TEXT NOT NULL,
+            custom_emoji_id_ru TEXT,
+            custom_emoji_id_en TEXT,
             price_stars INTEGER
                 CHECK (price_stars IS NULL OR price_stars > 0),
             price_rub INTEGER
@@ -392,13 +422,14 @@ def _migrate_payment_provider_schema(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute(
-        """
+        f"""
         INSERT INTO private_tariffs_payment_new (
-            tariff_id, name_ru, name_en, price_stars, price_rub,
-            duration_days, is_lifetime, sort_order, is_active, created_at,
-            updated_at
+            tariff_id, name_ru, name_en, custom_emoji_id_ru,
+            custom_emoji_id_en, price_stars, price_rub, duration_days,
+            is_lifetime, sort_order, is_active, created_at, updated_at
         )
-        SELECT tariff_id, name_ru, name_en, price_stars, NULL, duration_days,
+        SELECT tariff_id, name_ru, name_en, {custom_emoji_id_ru},
+               {custom_emoji_id_en}, price_stars, NULL, duration_days,
                is_lifetime, sort_order, is_active, created_at, updated_at
         FROM private_tariffs
         """
@@ -552,6 +583,8 @@ async def initialize_private_storage() -> None:
                 tariff_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name_ru TEXT NOT NULL,
                 name_en TEXT NOT NULL,
+                custom_emoji_id_ru TEXT,
+                custom_emoji_id_en TEXT,
                 price_stars INTEGER NOT NULL CHECK (price_stars > 0),
                 duration_days INTEGER,
                 is_lifetime INTEGER NOT NULL DEFAULT 0
@@ -672,6 +705,17 @@ async def initialize_private_storage() -> None:
         connection.execute("BEGIN IMMEDIATE")
         try:
             _migrate_lifetime_schema(connection)
+            tariff_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(private_tariffs)"
+                ).fetchall()
+            }
+            for column in ("custom_emoji_id_ru", "custom_emoji_id_en"):
+                if column not in tariff_columns:
+                    connection.execute(
+                        f"ALTER TABLE private_tariffs ADD COLUMN {column} TEXT"
+                    )
             _migrate_payment_provider_schema(connection)
             migration = connection.execute(
                 """
@@ -863,11 +907,15 @@ async def create_tariff(
     sort_order: int | None = None,
     *,
     is_lifetime: bool = False,
+    custom_emoji_id_ru: str | None = None,
+    custom_emoji_id_en: str | None = None,
 ) -> dict[str, Any]:
     name_ru = _validate_name(name_ru, "на русском")
     name_en = _validate_name(name_en, "на английском")
     _validate_price_rub(price_rub)
     _validate_subscription_term(duration_days, is_lifetime)
+    custom_emoji_id_ru = _validate_custom_emoji_id(custom_emoji_id_ru)
+    custom_emoji_id_en = _validate_custom_emoji_id(custom_emoji_id_en)
     if sort_order is not None and type(sort_order) is not int:
         raise ValueError("Sort order must be an integer")
     now = _timestamp()
@@ -883,14 +931,17 @@ async def create_tariff(
         cursor = connection.execute(
             """
             INSERT INTO private_tariffs (
-                name_ru, name_en, price_rub, duration_days, is_lifetime,
-                sort_order, is_active, created_at, updated_at
+                name_ru, name_en, custom_emoji_id_ru, custom_emoji_id_en,
+                price_rub, duration_days, is_lifetime, sort_order, is_active,
+                created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
             (
                 name_ru,
                 name_en,
+                custom_emoji_id_ru,
+                custom_emoji_id_en,
                 price_rub,
                 duration_days,
                 int(is_lifetime),
@@ -922,6 +973,14 @@ def _validate_name(value: str, label: str) -> str:
             f"Название {label} должно содержать от 1 до 120 печатных символов."
         )
     return value
+
+
+def _validate_custom_emoji_id(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("ID кастомного эмодзи должен быть непустой строкой.")
+    return value.strip()
 
 
 def _validate_price_rub(value: int) -> None:
@@ -1017,11 +1076,30 @@ async def update_tariff(
     tariff_id: int,
     field: str,
     value: Any,
+    *,
+    custom_emoji_id: str | None = None,
 ) -> bool:
     value = _validate_field(field, value)
+    if field in {"name_ru", "name_en"}:
+        custom_emoji_id = _validate_custom_emoji_id(custom_emoji_id)
     now = _timestamp()
 
     def operation(connection: sqlite3.Connection) -> bool:
+        if field in {"name_ru", "name_en"}:
+            emoji_field = (
+                "custom_emoji_id_ru"
+                if field == "name_ru"
+                else "custom_emoji_id_en"
+            )
+            cursor = connection.execute(
+                f"""
+                UPDATE private_tariffs
+                SET {field} = ?, {emoji_field} = ?, updated_at = ?
+                WHERE tariff_id = ?
+                """,
+                (value, custom_emoji_id, now, tariff_id),
+            )
+            return cursor.rowcount == 1
         if field == "duration_days":
             cursor = connection.execute(
                 """
