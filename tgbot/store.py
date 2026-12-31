@@ -1,7 +1,9 @@
 """SQLite persistence. Every operation uses its own short-lived connection."""
 import asyncio
-from contextlib import closing
+from contextlib import closing, asynccontextmanager
+from weakref import WeakKeyDictionary
 import json
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -10,6 +12,27 @@ from pathlib import Path
 from .schedule import next_occurrence
 
 UTC = timezone.utc
+_LOCKS = WeakKeyDictionary()
+
+
+class _DatabaseLock:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.owner = None
+
+    @asynccontextmanager
+    async def hold(self):
+        task = asyncio.current_task()
+        if self.owner is task:
+            yield
+            return
+        async with self.lock:
+            self.owner = task
+            try:
+                yield
+            finally:
+                self.owner = None
+
 
 
 def stamp(value):
@@ -33,13 +56,31 @@ class ReminderStore:
     def __init__(self, path):
         self.path = str(path)
 
+    @asynccontextmanager
+    async def serialized(self):
+        # The supported runtime has one event loop and one polling process.
+        # Share the lock across store instances pointing to the same database.
+        locks = _LOCKS.setdefault(asyncio.get_running_loop(), {})
+        key = os.path.normcase(str(Path(self.path).resolve()))
+        lock = locks.setdefault(key, _DatabaseLock())
+        async with lock.hold():
+            yield
+
     def _run(self, operation):
         with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
             db.row_factory = sqlite3.Row
             return operation(db)
 
     async def run(self, operation):
-        return await asyncio.to_thread(self._run, operation)
+        async with self.serialized():
+            operation_task = asyncio.create_task(asyncio.to_thread(self._run, operation))
+            try:
+                return await asyncio.shield(operation_task)
+            except asyncio.CancelledError:
+                # A SQLite thread continues after cancellation. Keep serialization
+                # until its commit or rollback finishes.
+                await operation_task
+                raise
 
     async def init(self):
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -70,9 +111,9 @@ class ReminderStore:
             rows = db.execute("SELECT * FROM reminders WHERE owner=? AND status IN ('active','paused')", (owner,)).fetchall()
             for row in rows:
                 due = row["due"]
-                if row["kind"] in ("daily", "weekly", "monthly", "yearly"):
+                if row["kind"] in ("daily", "weekly", "monthly", "yearly") and datetime.fromisoformat(due) > now and row["token"] is None:
                     due = stamp(next_occurrence(row["kind"], json.loads(row["params"]), now, tz))
-                db.execute("UPDATE reminders SET tz=?,due=?,token=NULL,lease_until=NULL WHERE id=?", (tz, due, row["id"]))
+                db.execute("UPDATE reminders SET tz=?,due=? WHERE id=?", (tz, due, row["id"]))
         await self.run(op)
 
     async def create(self, owner, text, kind, params, due, tz):

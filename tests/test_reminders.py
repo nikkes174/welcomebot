@@ -60,6 +60,61 @@ class StoreAndWorkerTests(unittest.IsolatedAsyncioTestCase):
         return await self.store.create(owner, 'Оплатить сервер', kind, params or {},
                                        due or self.now, 'UTC')
 
+    async def test_timezone_keeps_overdue_and_claim(self):
+        rid = await self.create('daily', {'hour': 12, 'minute': 0})
+        claim = (await self.store.claim_due(self.now))[0]
+        await ReminderStore(self.path).set_timezone(42, 'Europe/Moscow')
+        row = await self.store.get(42, rid)
+        self.assertEqual(row['due'], self.now)
+        self.assertEqual(row['token'], claim['token'])
+        bot = AsyncMock()
+        # Release the synthetic claim before exercising recovery.
+        await self.store.failed(rid, claim['token'], self.now, 0)
+        await ReminderWorker(self.store, bot, {42}).tick(self.now)
+        bot.send_message.assert_awaited_once()
+
+    async def test_mutations_wait_for_send_acknowledgement(self):
+        from datetime import timedelta
+        for operation in ('timezone', 'edit', 'pause_resume'):
+            with self.subTest(operation=operation):
+                rid = await self.create()
+                entered, release = asyncio.Event(), asyncio.Event()
+                bot = AsyncMock()
+                async def send(*args, **kwargs):
+                    entered.set()
+                    await release.wait()
+                bot.send_message.side_effect = send
+                worker = ReminderWorker(self.store, bot, {42})
+                sending = asyncio.create_task(worker.tick(self.now))
+                await asyncio.wait_for(entered.wait(), 2)
+                other = ReminderStore(self.path)
+                started = asyncio.Event()
+                async def mutate():
+                    started.set()
+                    if operation == 'timezone':
+                        await other.set_timezone(42, 'Europe/Moscow')
+                    elif operation == 'edit':
+                        await other.update(42, rid, 'Edited', 'once', {}, self.now + timedelta(days=1), 'UTC')
+                    else:
+                        await other.pause(42, rid)
+                        await other.resume(42, rid, self.now)
+                changing = asyncio.create_task(mutate())
+                await started.wait()
+                await asyncio.sleep(0)
+                self.assertFalse(changing.done())
+                release.set()
+                await asyncio.wait_for(asyncio.gather(sending, changing), 2)
+                await worker.tick(self.now)
+                bot.send_message.assert_awaited_once()
+                row = await self.store.get(42, rid)
+                self.assertEqual(row['last_sent'], self.now)
+                if operation == 'edit':
+                    self.assertEqual(row['text'], 'Edited')
+                    self.assertEqual(row['status'], 'active')
+                else:
+                    self.assertEqual(row['status'], 'completed')
+                await self.store.delete(42, rid)
+
     async def test_persistence_and_owner_isolation(self):
         rid = await self.create()
         reopened = ReminderStore(self.path)

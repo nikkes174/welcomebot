@@ -12,6 +12,12 @@ class ReminderWorker:
         self.store, self.bot, self.admins = store, bot, set(admins)
 
     async def tick(self, now=None):
+        # Configuration changes and competing workers must wait until the
+        # Telegram result has been acknowledged in SQLite.
+        async with self.store.serialized():
+            await self._tick(now)
+
+    async def _tick(self, now=None):
         now = now or datetime.now(timezone.utc)
         for _ in range(100):
             rows = await self.store.claim_due(now, limit=1)
