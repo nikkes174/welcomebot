@@ -3,17 +3,12 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in the environment or .env}
+      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN}
+      ADMIN_ID: ${ADMIN_ID:-}
       ADMIN: ${ADMIN:-}
       DATA_DIR: /app/data
-      YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:-}
-      YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:-}
-      YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
-      PRIVATE_CHANNEL_ID: ${PRIVATE_CHANNEL_ID:?Set PRIVATE_CHANNEL_ID in the environment or .env}
-      PAYMENT_SUPPORT_CONTACT: ${PAYMENT_SUPPORT_CONTACT:?Set PAYMENT_SUPPORT_CONTACT in the environment or .env}
     volumes:
       - welcomebot_data:/app/data
-
 volumes:
   welcomebot_data:
     name: welcomebot-data

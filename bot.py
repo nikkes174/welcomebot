@@ -1,84 +1,26 @@
 import asyncio
 import logging
-
 from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
-
-from config import BOT_TOKEN
-from handlers.join_request import router as join_router
-from handlers.private_admin import router as private_admin_router
-from handlers.private_user import router as private_user_router
-from service.private_storage import initialize_private_storage
-from service.private_subscriptions import (
-    PrivateChannelUnavailable,
-    private_subscription_service,
-)
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
+from config import BOT_TOKEN, ADMINS, DB_PATH
+from tgbot.store import ReminderStore
+from tgbot.worker import ReminderWorker
+from tgbot.handlers import make_router
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
-
-
-async def on_startup(bot: Bot) -> None:
-    commands = [
-        BotCommand(command="start", description="Выбрать язык / Start"),
-        BotCommand(command="admin", description="Панель администратора"),
-        BotCommand(
-            command="paysupport",
-            description="Поддержка оплаты / Payment support",
-        ),
-    ]
-    await bot.set_my_commands(
-        commands,
-        scope=BotCommandScopeDefault(),
-    )
-    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    store = ReminderStore(DB_PATH)
+    await store.init()
+    bot = Bot(BOT_TOKEN)
+    dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
+    dp.include_router(make_router(store, set(ADMINS)))
+    task = asyncio.create_task(ReminderWorker(store, bot, ADMINS).run())
     try:
-        await private_subscription_service.check_channel_access(bot)
-    except PrivateChannelUnavailable:
-        logging.error(
-            "Private channel access is unavailable; subscription payments "
-            "will be "
-            "blocked until channel configuration and bot rights are fixed."
-        )
-    else:
-        logging.info("Private channel availability and bot rights verified.")
-
-
-async def main() -> None:
-    await initialize_private_storage()
-    bot = Bot(token=BOT_TOKEN)
-    dispatcher = Dispatcher(storage=MemoryStorage())
-    dispatcher.include_router(private_user_router)
-    dispatcher.include_router(private_admin_router)
-    dispatcher.include_router(join_router)
-
-    me = await bot.get_me()
-    logging.info("Bot started: @%s (%s)", me.username, me.id)
-    await on_startup(bot)
-    try:
-        recovered = await private_subscription_service.replay_pending_payments()
-        if recovered:
-            logging.info("Recovered %s pending payment event(s).", recovered)
-    except Exception:
-        logging.exception("Could not replay pending payment events at startup")
-    await private_subscription_service.start(bot)
-
-    try:
-        allowed_updates = set(dispatcher.resolve_used_update_types())
-        allowed_updates.update({"chat_join_request", "chat_member"})
-        await dispatcher.start_polling(
-            bot,
-            allowed_updates=sorted(allowed_updates),
-            # With task-per-update polling, getUpdates may acknowledge the
-            # payment before the handler has fsynced its recovery journal.
-            handle_as_tasks=False,
-        )
+        await dp.start_polling(bot, close_bot_session=False)
     finally:
-        await private_subscription_service.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await bot.session.close()
 
 
