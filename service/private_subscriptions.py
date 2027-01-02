@@ -38,6 +38,9 @@ from service.payment import (
 
 
 MAX_SUBSCRIPTION_REMINDER_ATTEMPTS = 5
+MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS = (
+    private_storage.MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS
+)
 PRIVATE_PAYMENT_SUCCESS_COPY = {
     "ru": {
         "paid": "Оплата подтверждена. Доступ активирован до {date}.",
@@ -74,7 +77,10 @@ def private_payment_success_text(
 ) -> str:
     selected = language if language in PRIVATE_PAYMENT_SUCCESS_COPY else "ru"
     copy = PRIVATE_PAYMENT_SUCCESS_COPY[selected]
-    if subscription["is_lifetime"]:
+    if (
+        subscription.get("is_lifetime")
+        or subscription.get("expires_at") is None
+    ):
         return copy["paid_lifetime"]
     return copy["paid"].format(
         date=private_storage.format_moscow_datetime(
@@ -90,6 +96,24 @@ def _normalize_payment_time(value: datetime | None) -> datetime | None:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _private_notification_failure_kind(
+    error: Exception,
+    *,
+    send_started: bool,
+) -> str:
+    if isinstance(error, (TelegramRetryAfter, TelegramServerError)):
+        return "transient"
+    if isinstance(error, TelegramNetworkError):
+        return "uncertain" if send_started else "transient"
+    if isinstance(error, TelegramAPIError):
+        return "permanent"
+    if send_started:
+        return "uncertain"
+    if isinstance(error, (ConnectionError, OSError, TimeoutError)):
+        return "transient"
+    return "permanent"
 
 
 class PrivateChannelUnavailable(RuntimeError):
@@ -319,7 +343,9 @@ class PrivateSubscriptionService:
             result["access_active"] = False
             result["invite_link"] = None
             return result
-        is_lifetime = bool(subscription["is_lifetime"])
+        is_lifetime = bool(subscription.get("is_lifetime")) or (
+            subscription.get("expires_at") is None
+        )
         expires_at = (
             datetime.fromisoformat(subscription["expires_at"])
             if subscription["expires_at"] is not None
@@ -830,6 +856,8 @@ class PrivateSubscriptionService:
             )
             if claimed is None:
                 continue
+            send_started = False
+            message_sent = False
             try:
                 subscription = await private_storage.get_subscription(
                     claimed["user_id"]
@@ -859,13 +887,13 @@ class PrivateSubscriptionService:
                     else None
                 )
                 text = private_payment_success_text(subscription, language)
-                await self.payment_gateway._send_with_retries(
-                    lambda: bot.send_message(
-                        claimed["user_id"],
-                        text,
-                        reply_markup=reply_markup,
-                    )
+                send_started = True
+                await bot.send_message(
+                    claimed["user_id"],
+                    text,
+                    reply_markup=reply_markup,
                 )
+                message_sent = True
                 marked = (
                     await private_storage.mark_private_payment_notification_sent(
                         order_id
@@ -877,26 +905,96 @@ class PrivateSubscriptionService:
                     )
                 sent += 1
             except Exception as error:
-                retry_after = getattr(error, "retry_after", None)
-                retry_delay = max(1, self.interval_seconds)
-                if retry_after is not None:
+                failure_kind = (
+                    "uncertain"
+                    if message_sent
+                    else _private_notification_failure_kind(
+                        error,
+                        send_started=send_started,
+                    )
+                )
+                error_reason = f"{type(error).__name__}: {error}"[:500]
+                if failure_kind == "transient":
+                    retry_delay = max(1, self.interval_seconds)
+                    retry_after = getattr(error, "retry_after", None)
+                    if retry_after is not None:
+                        try:
+                            retry_delay = max(
+                                retry_delay,
+                                int(float(retry_after)),
+                            )
+                        except (TypeError, ValueError):
+                            pass
                     try:
-                        retry_delay = max(
-                            retry_delay,
-                            int(float(retry_after)),
+                        deferred = (
+                            await private_storage.defer_private_payment_notification(
+                                order_id,
+                                error_reason,
+                                retry_delay,
+                            )
                         )
-                    except (TypeError, ValueError):
-                        pass
-                logging.exception(
-                    "Could not deliver private payment notification for "
-                    "order %s; retry scheduled",
-                    order_id,
-                )
-                await private_storage.defer_private_payment_notification(
-                    order_id,
-                    f"{type(error).__name__}: {error}",
-                    retry_delay,
-                )
+                    except Exception:
+                        logging.exception(
+                            "Could not persist retry state for private payment "
+                            "notification order %s",
+                            order_id,
+                        )
+                        continue
+                    if claimed["attempts"] >= (
+                        MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS
+                    ):
+                        logging.error(
+                            "Private payment notification for order %s failed "
+                            "after %s attempts: %s",
+                            order_id,
+                            claimed["attempts"],
+                            error_reason,
+                        )
+                    elif deferred:
+                        logging.warning(
+                            "Temporary private payment notification failure for "
+                            "order %s; retry %s/%s scheduled: %s",
+                            order_id,
+                            claimed["attempts"],
+                            MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS,
+                            error_reason,
+                        )
+                elif failure_kind == "uncertain":
+                    try:
+                        mark_uncertain = (
+                            private_storage.mark_private_payment_notification_uncertain
+                        )
+                        await mark_uncertain(order_id, error_reason)
+                    except Exception:
+                        logging.exception(
+                            "Could not persist uncertain outcome for private "
+                            "payment notification order %s",
+                            order_id,
+                        )
+                    logging.warning(
+                        "Private payment notification outcome is uncertain for "
+                        "order %s; retry suppressed to avoid duplicates: %s",
+                        order_id,
+                        error_reason,
+                    )
+                else:
+                    try:
+                        mark_failed = (
+                            private_storage.mark_private_payment_notification_failed
+                        )
+                        await mark_failed(order_id, error_reason)
+                    except Exception:
+                        logging.exception(
+                            "Could not persist failed state for private payment "
+                            "notification order %s",
+                            order_id,
+                        )
+                    logging.error(
+                        "Permanent private payment notification failure for "
+                        "order %s: %s",
+                        order_id,
+                        error_reason,
+                    )
         return sent
 
     async def create_invite_link(self, bot: Bot, user_id: int) -> str | None:

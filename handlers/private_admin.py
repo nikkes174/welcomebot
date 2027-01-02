@@ -42,6 +42,13 @@ PAYMENT_STATUS_NAMES = {
     "failed": "Не прошёл",
     "review": "Требует проверки",
 }
+PAYMENT_NOTIFICATION_STATUS_NAMES = {
+    "pending": "Ожидает отправки",
+    "sending": "Отправляется",
+    "sent": "Отправлено",
+    "failed": "Ошибка доставки",
+    "uncertain": "Результат неизвестен",
+}
 ADMIN_LIST_PAGE_SIZE = 20
 
 
@@ -758,21 +765,32 @@ async def payment_history(callback: types.CallbackQuery) -> None:
             if row["amount_rub"] is not None
             else f"{row['amount_stars']} XTR"
         )
-        blocks.append(
-            "\n".join(
-                (
-                    _person_label(row),
-                    f"Тариф: {row['tariff_name_ru']}",
-                    f"Стоимость: {amount}",
-                    f"Длительность: {duration}",
-                    (
-                        "Статус: "
-                        f"{PAYMENT_STATUS_NAMES.get(row['status'], row['status'])}"
-                    ),
-                    f"Дата оплаты: {paid_at}",
-                )
+        details = [
+            _person_label(row),
+            f"Тариф: {row['tariff_name_ru']}",
+            f"Стоимость: {amount}",
+            f"Длительность: {duration}",
+            (
+                "Статус: "
+                f"{PAYMENT_STATUS_NAMES.get(row['status'], row['status'])}"
+            ),
+            f"Дата оплаты: {paid_at}",
+        ]
+        notification_status = row.get("notification_status")
+        if notification_status:
+            notification_status_name = PAYMENT_NOTIFICATION_STATUS_NAMES.get(
+                notification_status,
+                notification_status,
             )
-        )
+            details.append(
+                "Уведомление: "
+                f"{notification_status_name}"
+            )
+        if row.get("notification_error"):
+            details.append(
+                f"Ошибка доставки уведомления: {row['notification_error']}"
+            )
+        blocks.append("\n".join(details))
     await _send_blocks(
         callback.message,
         f"История платежей (страница {page + 1}):",

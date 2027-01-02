@@ -539,17 +539,16 @@ async def successful_payment(message: types.Message) -> None:
         return
 
     subscription = result["subscription"]
-    paid_text = (
-        _text(language, "paid_lifetime")
-        if subscription["is_lifetime"]
-        else _text(
-            language,
-            "paid",
-            date=private_storage.format_moscow_datetime(
-                subscription["expires_at"],
-                language=language,
-            ),
-        )
+    is_lifetime = bool(subscription.get("is_lifetime")) or (
+        subscription.get("expires_at") is None
+    )
+    paid_text = _text(language, "paid_lifetime") if is_lifetime else _text(
+        language,
+        "paid",
+        date=private_storage.format_moscow_datetime(
+            subscription["expires_at"],
+            language=language,
+        ),
     )
     if result.get("invite_link"):
         await message.answer(

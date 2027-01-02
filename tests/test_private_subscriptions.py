@@ -6,7 +6,12 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.methods import SendMessage
 from handlers import join_request
 from handlers import private_admin
@@ -24,6 +29,7 @@ from service.private_subscriptions import (
     PrivateChannelNotConfigured,
     PrivateChannelUnavailable,
     PrivateSubscriptionService,
+    private_payment_success_text,
 )
 from service.payment import PaymentService
 
@@ -115,6 +121,29 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             user_id,
             tariff["tariff_id"],
         )
+
+    async def _paid_rub_order(self, user_id, tariff):
+        order = await private_storage.create_rub_order(
+            user_id,
+            tariff["tariff_id"],
+        )
+        payment_id = f"notification-payment-{order['order_id']}"
+        bound = await private_storage.bind_rub_provider_payment(
+            order["order_id"],
+            payment_id,
+            "https://yookassa.test/notification",
+            "pending",
+        )
+        self.assertIsNotNone(bound)
+        settlement = await private_storage.settle_yookassa_payment(
+            order["order_id"],
+            user_id=user_id,
+            amount_rub=tariff["price_rub"],
+            payment_id=payment_id,
+            paid_at=datetime.now(timezone.utc),
+        )
+        self.assertTrue(settlement["accepted"])
+        return order, settlement
 
     async def test_language_and_age_confirmation_persist(self):
         await private_storage.register_user(
@@ -308,6 +337,98 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             connection.close()
         self.assertEqual(row, ("legacy-order", 12345))
+
+    async def test_notification_status_migration_preserves_existing_rows(self):
+        database_path = os.environ["PROTOCOL_DB_PATH"]
+        connection = sqlite3.connect(database_path)
+        try:
+            connection.execute("DROP TABLE private_payment_notifications")
+            connection.execute(
+                """
+                CREATE TABLE private_payment_notifications (
+                    order_id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'sending', 'sent')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT NOT NULL,
+                    claimed_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    sent_at TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO private_payment_notifications (
+                    order_id, user_id, status, attempts, next_attempt_at,
+                    last_error, created_at, updated_at
+                )
+                VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)
+                """,
+                (
+                    "legacy-notification",
+                    1001,
+                    3,
+                    "2030-01-01T00:00:00+00:00",
+                    "previous transient error",
+                    "2026-12-01T00:00:00+00:00",
+                    "2026-12-01T00:00:00+00:00",
+                ),
+            )
+            connection.execute(
+                """
+                CREATE INDEX ix_private_payment_notifications_due
+                ON private_payment_notifications(status, next_attempt_at)
+                """
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        await private_storage.initialize_private_storage()
+
+        connection = sqlite3.connect(database_path)
+        try:
+            row = connection.execute(
+                """
+                SELECT status, attempts, last_error
+                FROM private_payment_notifications
+                WHERE order_id = ?
+                """,
+                ("legacy-notification",),
+            ).fetchone()
+            connection.execute(
+                """
+                UPDATE private_payment_notifications
+                SET status = 'failed' WHERE order_id = ?
+                """,
+                ("legacy-notification",),
+            )
+            connection.execute(
+                """
+                UPDATE private_payment_notifications
+                SET status = 'uncertain' WHERE order_id = ?
+                """,
+                ("legacy-notification",),
+            )
+            terminal_status = connection.execute(
+                """
+                SELECT status FROM private_payment_notifications
+                WHERE order_id = ?
+                """,
+                ("legacy-notification",),
+            ).fetchone()
+            connection.commit()
+        finally:
+            connection.close()
+        self.assertEqual(
+            row,
+            ("pending", 3, "previous transient error"),
+        )
+        self.assertEqual(terminal_status, ("uncertain",))
 
     async def test_payment_schema_reinitialization_preserves_bound_yookassa_order(
         self,
@@ -1351,7 +1472,9 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         )
         bot.send_message.assert_awaited_once()
 
-    async def test_private_payment_notification_is_recovered_after_restart(self):
+    async def test_inflight_payment_notification_is_not_retried_after_restart(
+        self,
+    ):
         user_id = await self._ready_user(39, "en")
         tariff = await private_storage.create_tariff(
             "Месяц",
@@ -1400,16 +1523,254 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             "service.private_subscriptions.PRIVATE_CHANNEL_ID",
             -1001122334455,
         ):
-            sent = await restarted_service.process_pending_payment_notifications(
-                bot
-            )
+            sent = await restarted_service.process_pending_payment_notifications(bot)
 
         self.assertEqual(recovered, 1)
-        self.assertEqual(sent, 1)
+        self.assertEqual(sent, 0)
+        bot.send_message.assert_not_awaited()
+        row = (await private_storage.list_payment_history(1))[0]
+        self.assertEqual(row["notification_status"], "uncertain")
+        self.assertIn("unknown after process restart", row["notification_error"])
+        self.assertEqual(
+            await private_storage.get_due_private_payment_notifications(),
+            [],
+        )
+
+    async def test_permanent_payment_notification_failure_is_saved_and_visible(
+        self,
+    ):
+        user_id = await self._ready_user(39, "en")
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        order, _ = await self._paid_rub_order(user_id, tariff)
+        telegram_error = TelegramBadRequest(
+            method=SendMessage(chat_id=user_id, text=""),
+            message="chat not found",
+        )
+        bot = SimpleNamespace(
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+paid")
+            ),
+            send_message=AsyncMock(side_effect=telegram_error),
+        )
+        service = PrivateSubscriptionService()
+
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001122334455,
+        ):
+            self.assertEqual(
+                await service.process_pending_payment_notifications(bot),
+                0,
+            )
+            self.assertEqual(
+                await service.process_pending_payment_notifications(bot),
+                0,
+            )
+
         bot.send_message.assert_awaited_once()
-        self.assertIn("Payment confirmed.", bot.send_message.await_args.args[1])
-        notification = await private_storage.get_due_private_payment_notifications()
-        self.assertEqual(notification, [])
+        await private_storage.initialize_private_storage()
+        history_row = next(
+            row
+            for row in await private_storage.list_payment_history(10)
+            if row["order_id"] == order["order_id"]
+        )
+        self.assertEqual(history_row["notification_status"], "failed")
+        self.assertEqual(history_row["notification_attempts"], 1)
+        self.assertIn("chat not found", history_row["notification_error"])
+        self.assertEqual(
+            await private_storage.get_due_private_payment_notifications(),
+            [],
+        )
+
+        admin_callback = SimpleNamespace(
+            data="private_admin:payments",
+            from_user=SimpleNamespace(id=100),
+            message=SimpleNamespace(
+                chat=SimpleNamespace(type="private"),
+                answer=AsyncMock(),
+            ),
+            answer=AsyncMock(),
+        )
+        with patch.object(private_admin, "ADMINS", [100]):
+            await private_admin.payment_history(admin_callback)
+        messages = "\n".join(
+            call.args[0]
+            for call in admin_callback.message.answer.await_args_list
+            if call.args
+        )
+        self.assertIn("Ошибка доставки уведомления", messages)
+        self.assertIn("Уведомление: Ошибка доставки", messages)
+        self.assertIn("chat not found", messages)
+
+    async def test_transient_payment_notification_failure_has_attempt_limit(self):
+        user_id = await self._ready_user(40)
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        order, _ = await self._paid_rub_order(user_id, tariff)
+        retry = TelegramRetryAfter(
+            method=SendMessage(chat_id=user_id, text=""),
+            message="Please retry",
+            retry_after=0,
+        )
+        create_invite = AsyncMock()
+        create_invite.side_effect = lambda **kwargs: SimpleNamespace(
+            invite_link=f"https://t.me/+paid-{create_invite.await_count}"
+        )
+        bot = SimpleNamespace(
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=create_invite,
+            send_message=AsyncMock(side_effect=retry),
+        )
+        service = PrivateSubscriptionService(interval_seconds=0)
+        max_attempts = private_storage.MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS
+
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001122334455,
+        ):
+            for attempt in range(max_attempts):
+                self.assertEqual(
+                    await service.process_pending_payment_notifications(bot),
+                    0,
+                )
+                if attempt + 1 < max_attempts:
+                    connection = sqlite3.connect(
+                        os.environ["PROTOCOL_DB_PATH"]
+                    )
+                    try:
+                        connection.execute(
+                            """
+                            UPDATE private_payment_notifications
+                            SET next_attempt_at = '2000-01-01T00:00:00+00:00'
+                            WHERE order_id = ?
+                            """,
+                            (order["order_id"],),
+                        )
+                        connection.commit()
+                    finally:
+                        connection.close()
+
+            self.assertEqual(
+                await service.process_pending_payment_notifications(bot),
+                0,
+            )
+
+        self.assertEqual(bot.send_message.await_count, max_attempts)
+        self.assertEqual(bot.send_message.await_args.args[0], user_id)
+        history_row = next(
+            row
+            for row in await private_storage.list_payment_history(10)
+            if row["order_id"] == order["order_id"]
+        )
+        self.assertEqual(history_row["notification_status"], "failed")
+        self.assertEqual(history_row["notification_attempts"], max_attempts)
+        self.assertIn("Please retry", history_row["notification_error"])
+        self.assertEqual(
+            await private_storage.get_due_private_payment_notifications(),
+            [],
+        )
+
+    async def test_telegram_server_error_is_retried_as_transient(self):
+        user_id = await self._ready_user(42)
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        order, _ = await self._paid_rub_order(user_id, tariff)
+        server_error = TelegramServerError(
+            method=SendMessage(chat_id=user_id, text=""),
+            message="Internal Server Error",
+        )
+        bot = SimpleNamespace(
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+paid")
+            ),
+            send_message=AsyncMock(side_effect=server_error),
+        )
+        service = PrivateSubscriptionService()
+
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001122334455,
+        ):
+            self.assertEqual(
+                await service.process_pending_payment_notifications(bot),
+                0,
+            )
+            self.assertEqual(
+                await service.process_pending_payment_notifications(bot),
+                0,
+            )
+
+        bot.send_message.assert_awaited_once()
+        history_row = next(
+            row
+            for row in await private_storage.list_payment_history(10)
+            if row["order_id"] == order["order_id"]
+        )
+        self.assertEqual(history_row["notification_status"], "pending")
+        self.assertEqual(history_row["notification_attempts"], 1)
+
+    async def test_uncertain_payment_notification_result_is_not_retried(self):
+        user_id = await self._ready_user(41)
+        tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        order, _ = await self._paid_rub_order(user_id, tariff)
+        network_error = TelegramNetworkError(
+            method=SendMessage(chat_id=user_id, text=""),
+            message="Connection closed",
+        )
+        bot = SimpleNamespace(
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                return_value=SimpleNamespace(invite_link="https://t.me/+paid")
+            ),
+            send_message=AsyncMock(side_effect=network_error),
+        )
+        service = PrivateSubscriptionService()
+
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001122334455,
+        ):
+            self.assertEqual(
+                await service.process_pending_payment_notifications(bot),
+                0,
+            )
+            self.assertEqual(
+                await service.process_pending_payment_notifications(bot),
+                0,
+            )
+
+        bot.send_message.assert_awaited_once()
+        history_row = next(
+            row
+            for row in await private_storage.list_payment_history(10)
+            if row["order_id"] == order["order_id"]
+        )
+        self.assertEqual(history_row["notification_status"], "uncertain")
+        self.assertIn("Connection closed", history_row["notification_error"])
+        self.assertEqual(
+            await private_storage.get_due_private_payment_notifications(),
+            [],
+        )
 
     async def test_successful_payment_passes_message_time_to_settlement(self):
         user_id = await self._ready_user(32, "en")
@@ -1458,6 +1819,56 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         invite_button = reply_markup.inline_keyboard[0][0]
         self.assertEqual(invite_button.url, "https://t.me/+paid")
         self.assertEqual(invite_button.text, "Join the channel")
+
+    async def test_payment_success_copy_treats_null_expiry_as_lifetime(self):
+        self.assertEqual(
+            private_payment_success_text(
+                {"is_lifetime": False, "expires_at": None},
+                "en",
+            ),
+            "Payment confirmed. Lifetime access activated.",
+        )
+
+    async def test_successful_payment_handles_null_expiry_and_sends_invite(self):
+        user_id = await self._ready_user(32, "en")
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=user_id),
+            successful_payment=SimpleNamespace(
+                invoice_payload="paid-order",
+                currency="XTR",
+                total_amount=700,
+                telegram_payment_charge_id="lifetime-charge",
+            ),
+            date=datetime(2026, 12, 28, 10, 15, tzinfo=timezone.utc),
+            bot=SimpleNamespace(),
+            answer=AsyncMock(),
+        )
+        result = {
+            "accepted": True,
+            "duplicate": False,
+            "subscription": {
+                "is_lifetime": False,
+                "expires_at": None,
+            },
+            "invite_link": "https://t.me/+lifetime",
+        }
+
+        with patch.object(
+            private_user.private_subscription_service,
+            "process_successful_payment",
+            new=AsyncMock(return_value=result),
+        ):
+            await private_user.successful_payment(message)
+
+        self.assertIn(
+            "Lifetime access activated.",
+            message.answer.await_args.args[0],
+        )
+        invite_button = message.answer.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            invite_button.inline_keyboard[0][0].url,
+            "https://t.me/+lifetime",
+        )
 
     async def test_successful_payment_link_failure_has_no_retry_button(self):
         user_id = await self._ready_user(32, "en")
@@ -1817,6 +2228,96 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "Доступ: Бессрочно",
             admin_message.answer.await_args.args[0],
+        )
+
+    async def test_preexisting_order_settlement_preserves_lifetime_access(self):
+        user_id = await self._ready_user(1402, "en")
+        finite_tariff = await private_storage.create_tariff(
+            "Месяц",
+            "Month",
+            500,
+            30,
+        )
+        finite_order = await private_storage.create_rub_order(
+            user_id,
+            finite_tariff["tariff_id"],
+        )
+        finite_payment_id = "finite-order-paid-later"
+        self.assertIsNotNone(
+            await private_storage.bind_rub_provider_payment(
+                finite_order["order_id"],
+                finite_payment_id,
+                "https://yookassa.test/old-order",
+                "pending",
+            )
+        )
+        lifetime_tariff = await private_storage.create_tariff(
+            "Бессрочно",
+            "Lifetime",
+            700,
+            None,
+            is_lifetime=True,
+        )
+        lifetime_order = await self._order(user_id, lifetime_tariff)
+        bot = SimpleNamespace(
+            unban_chat_member=AsyncMock(),
+            create_chat_invite_link=AsyncMock(
+                side_effect=[
+                    SimpleNamespace(invite_link="https://t.me/+lifetime"),
+                    SimpleNamespace(
+                        invite_link="https://t.me/+lifetime-preserved"
+                    ),
+                ]
+            ),
+            send_message=AsyncMock(),
+        )
+        service = PrivateSubscriptionService()
+
+        with patch(
+            "service.private_subscriptions.PRIVATE_CHANNEL_ID",
+            -1001234567890,
+        ):
+            lifetime_result = await service.settle_payment(
+                bot,
+                lifetime_order["order_id"],
+                user_id=user_id,
+                currency="XTR",
+                total_amount=700,
+                payment_charge_id="lifetime-first",
+            )
+            old_order_result = await private_storage.settle_yookassa_payment(
+                finite_order["order_id"],
+                user_id=user_id,
+                amount_rub=500,
+                payment_id=finite_payment_id,
+            )
+            sent = await service.process_pending_payment_notifications(bot)
+
+        subscription = await private_storage.get_subscription(user_id)
+        self.assertTrue(lifetime_result["accepted"])
+        self.assertTrue(old_order_result["accepted"])
+        self.assertEqual(sent, 1)
+        self.assertTrue(subscription["is_lifetime"])
+        self.assertIsNone(subscription["expires_at"])
+        self.assertEqual(subscription["last_order_id"], lifetime_order["order_id"])
+        self.assertEqual(
+            private_payment_success_text(old_order_result["subscription"], "en"),
+            "Payment confirmed. Lifetime access activated.",
+        )
+        self.assertNotIn(
+            "expire_date",
+            bot.create_chat_invite_link.await_args_list[-1].kwargs,
+        )
+        bot.send_message.assert_awaited_once()
+        self.assertIn(
+            "Lifetime access activated.",
+            bot.send_message.await_args.args[1],
+        )
+        self.assertEqual(
+            bot.send_message.await_args.kwargs["reply_markup"]
+            .inline_keyboard[0][0]
+            .url,
+            "https://t.me/+lifetime-preserved",
         )
 
     async def test_calendar_expiry_migration_is_idempotent_and_never_shortens(self):

@@ -13,6 +13,7 @@ from config import PROTOCOL_DB_PATH
 
 MAX_TARIFF_PRICE_RUB = 1_000_000_000
 MAX_ACCESS_DAYS = 36_500
+MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS = 5
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 SUBSCRIPTION_EXPIRY_MIGRATION_KEY = "calendar_expiry_version"
 SUBSCRIPTION_EXPIRY_MIGRATION_VERSION = "1"
@@ -534,6 +535,79 @@ def _migrate_payment_provider_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_private_payment_notification_schema(
+    connection: sqlite3.Connection,
+) -> None:
+    table = connection.execute(
+        """
+        SELECT sql FROM sqlite_master
+        WHERE type = 'table' AND name = 'private_payment_notifications'
+        """
+    ).fetchone()
+    if table is None:
+        return
+
+    schema = (table["sql"] or "").lower()
+    if "'failed'" not in schema or "'uncertain'" not in schema:
+        connection.execute(
+            """
+            CREATE TABLE private_payment_notifications_new (
+                order_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (
+                        status IN (
+                            'pending', 'sending', 'sent', 'failed', 'uncertain'
+                        )
+                    ),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                claimed_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sent_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO private_payment_notifications_new (
+                order_id, user_id, status, attempts, next_attempt_at,
+                claimed_at, last_error, created_at, updated_at, sent_at
+            )
+            SELECT order_id, user_id, status, attempts, next_attempt_at,
+                   claimed_at, last_error, created_at, updated_at, sent_at
+            FROM private_payment_notifications
+            """
+        )
+        connection.execute("DROP TABLE private_payment_notifications")
+        connection.execute(
+            """
+            ALTER TABLE private_payment_notifications_new
+            RENAME TO private_payment_notifications
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX ix_private_payment_notifications_due
+            ON private_payment_notifications(status, next_attempt_at)
+            """
+        )
+
+    now = _timestamp()
+    connection.execute(
+        """
+        UPDATE private_payment_notifications
+        SET status = 'failed', claimed_at = NULL,
+            last_error = COALESCE(last_error, 'Maximum attempts reached'),
+            updated_at = ?
+        WHERE status = 'pending' AND attempts >= ?
+        """,
+        (now, MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS),
+    )
+
+
 def _database_path() -> str:
     return os.path.abspath(os.getenv("PROTOCOL_DB_PATH", PROTOCOL_DB_PATH))
 
@@ -684,7 +758,11 @@ async def initialize_private_storage() -> None:
                 order_id TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'sending', 'sent')),
+                    CHECK (
+                        status IN (
+                            'pending', 'sending', 'sent', 'failed', 'uncertain'
+                        )
+                    ),
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at TEXT NOT NULL,
                 claimed_at TEXT,
@@ -729,6 +807,7 @@ async def initialize_private_storage() -> None:
                         f"ALTER TABLE private_tariffs ADD COLUMN {column} TEXT"
                     )
             _migrate_payment_provider_schema(connection)
+            _migrate_private_payment_notification_schema(connection)
             invite_link_columns = {
                 row["name"]
                 for row in connection.execute(
@@ -1270,7 +1349,8 @@ async def create_rub_order(
                 raise PermissionError("Age confirmation is required")
             subscription = connection.execute(
                 """
-                SELECT is_lifetime, status FROM private_subscriptions
+                SELECT is_lifetime, status, expires_at
+                FROM private_subscriptions
                 WHERE user_id = ?
                 """,
                 (user_id,),
@@ -1278,7 +1358,10 @@ async def create_rub_order(
             if (
                 subscription is not None
                 and subscription["status"] == "active"
-                and subscription["is_lifetime"]
+                and (
+                    subscription["is_lifetime"]
+                    or subscription["expires_at"] is None
+                )
             ):
                 raise PermissionError("Lifetime access is already active")
 
@@ -1383,7 +1466,8 @@ async def create_star_order(
                 raise LookupError("Tariff is unavailable")
             subscription = connection.execute(
                 """
-                SELECT is_lifetime, status FROM private_subscriptions
+                SELECT is_lifetime, status, expires_at
+                FROM private_subscriptions
                 WHERE user_id = ?
                 """,
                 (user_id,),
@@ -1391,7 +1475,10 @@ async def create_star_order(
             if (
                 subscription is not None
                 and subscription["status"] == "active"
-                and subscription["is_lifetime"]
+                and (
+                    subscription["is_lifetime"]
+                    or subscription["expires_at"] is None
+                )
             ):
                 raise PermissionError("Lifetime access is already active")
             connection.execute(
@@ -1694,7 +1781,10 @@ async def _settle_private_order(
             existing_is_lifetime = bool(
                 existing
                 and existing["status"] == "active"
-                and existing["is_lifetime"]
+                and (
+                    existing["is_lifetime"]
+                    or existing["expires_at"] is None
+                )
             )
             order_is_lifetime = bool(order["is_lifetime"])
             preserve_lifetime = existing_is_lifetime and not order_is_lifetime
@@ -1836,10 +1926,15 @@ async def get_due_private_payment_notifications(
             """
             SELECT * FROM private_payment_notifications
             WHERE status = 'pending' AND next_attempt_at <= ?
+              AND attempts < ?
             ORDER BY created_at, order_id
             LIMIT ?
             """,
-            (now, max(1, min(limit, 500))),
+            (
+                now,
+                MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS,
+                max(1, min(limit, 500)),
+            ),
         ).fetchall(),
     )
     return [_row_dict(row) for row in rows]
@@ -1860,8 +1955,15 @@ async def claim_private_payment_notification(
                     claimed_at = ?, updated_at = ?, last_error = NULL
                 WHERE order_id = ? AND status = 'pending'
                   AND next_attempt_at <= ?
+                  AND attempts < ?
                 """,
-                (now, now, order_id, now),
+                (
+                    now,
+                    now,
+                    order_id,
+                    now,
+                    MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS,
+                ),
             )
             if updated.rowcount != 1:
                 connection.rollback()
@@ -1911,13 +2013,67 @@ async def defer_private_payment_notification(
         lambda connection: connection.execute(
             """
             UPDATE private_payment_notifications
-            SET status = 'pending', next_attempt_at = ?, claimed_at = NULL,
-                updated_at = ?, last_error = ?
+            SET status = CASE
+                    WHEN attempts >= ? THEN 'failed'
+                    ELSE 'pending'
+                END,
+                next_attempt_at = CASE
+                    WHEN attempts >= ? THEN next_attempt_at
+                    ELSE ?
+                END,
+                claimed_at = NULL, updated_at = ?, last_error = ?
             WHERE order_id = ? AND status = 'sending'
             """,
-            (retry_at, _timestamp(now), error[:500], order_id),
+            (
+                MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS,
+                MAX_PRIVATE_PAYMENT_NOTIFICATION_ATTEMPTS,
+                retry_at,
+                _timestamp(now),
+                error[:500],
+                order_id,
+            ),
         ).rowcount
         == 1,
+    )
+
+
+async def _finish_private_payment_notification(
+    order_id: str,
+    status: str,
+    error: str,
+) -> bool:
+    if status not in {"failed", "uncertain"}:
+        raise ValueError("Unsupported terminal notification status")
+    now = _timestamp()
+    return await asyncio.to_thread(
+        _with_connection,
+        lambda connection: connection.execute(
+            """
+            UPDATE private_payment_notifications
+            SET status = ?, claimed_at = NULL, updated_at = ?, last_error = ?
+            WHERE order_id = ? AND status = 'sending'
+            """,
+            (status, now, error[:500], order_id),
+        ).rowcount
+        == 1,
+    )
+
+
+async def mark_private_payment_notification_failed(
+    order_id: str,
+    error: str,
+) -> bool:
+    return await _finish_private_payment_notification(order_id, "failed", error)
+
+
+async def mark_private_payment_notification_uncertain(
+    order_id: str,
+    error: str,
+) -> bool:
+    return await _finish_private_payment_notification(
+        order_id,
+        "uncertain",
+        error,
     )
 
 
@@ -1928,11 +2084,15 @@ async def recover_inflight_private_payment_notifications() -> int:
         lambda connection: connection.execute(
             """
             UPDATE private_payment_notifications
-            SET status = 'pending', claimed_at = NULL, next_attempt_at = ?,
-                updated_at = ?, last_error = 'Recovered after restart'
+            SET status = 'uncertain', claimed_at = NULL,
+                updated_at = ?,
+                last_error = COALESCE(
+                    last_error,
+                    'Notification outcome unknown after process restart'
+                )
             WHERE status = 'sending'
             """,
-            (now, now),
+            (now,),
         ).rowcount,
     )
 
@@ -2001,7 +2161,9 @@ async def get_subscription(user_id: int) -> dict[str, Any] | None:
         ),
     )
     if result is not None:
-        result["is_lifetime"] = bool(result["is_lifetime"])
+        result["is_lifetime"] = bool(result["is_lifetime"]) or (
+            result["expires_at"] is None
+        )
     return result
 
 
@@ -2015,7 +2177,7 @@ async def has_lifetime_subscription(user_id: int) -> bool:
             WHERE u.user_id = ?
               AND u.age_confirmed_at IS NOT NULL
               AND s.status = 'active'
-              AND s.is_lifetime = 1
+              AND (s.is_lifetime = 1 OR s.expires_at IS NULL)
             """,
             (user_id,),
         ).fetchone()
@@ -2038,7 +2200,8 @@ async def has_valid_subscription(user_id: int) -> bool:
               AND s.status = 'active'
               AND (
                     s.is_lifetime = 1
-                    OR (s.is_lifetime = 0 AND s.expires_at > ?)
+                    OR s.expires_at IS NULL
+                    OR s.expires_at > ?
               )
             """,
             (user_id, now),
@@ -2108,8 +2271,10 @@ async def can_use_subscription_invite_link(
         ):
             return False
 
-        is_lifetime = bool(row["is_lifetime"])
         subscription_expires_at = row["subscription_expires_at"]
+        is_lifetime = bool(row["is_lifetime"]) or (
+            subscription_expires_at is None
+        )
         if is_lifetime:
             if subscription_expires_at is not None:
                 return False
@@ -2468,7 +2633,9 @@ async def list_subscriptions(
         ).fetchall()
         result = [dict(row) for row in rows]
         for subscription in result:
-            subscription["is_lifetime"] = bool(subscription["is_lifetime"])
+            subscription["is_lifetime"] = bool(subscription["is_lifetime"]) or (
+                subscription["expires_at"] is None
+            )
         return result
 
     return await asyncio.to_thread(_with_connection, operation)
@@ -2481,9 +2648,14 @@ async def list_payment_history(
     def operation(connection: sqlite3.Connection):
         rows = connection.execute(
             """
-            SELECT o.*, u.username, u.display_name
+            SELECT o.*, u.username, u.display_name,
+                   n.status AS notification_status,
+                   n.attempts AS notification_attempts,
+                   n.last_error AS notification_error
             FROM private_orders o
             LEFT JOIN private_users u ON u.user_id = o.user_id
+            LEFT JOIN private_payment_notifications n
+                ON n.order_id = o.order_id
             ORDER BY o.created_at DESC, o.order_id DESC
             LIMIT ?
             OFFSET ?
