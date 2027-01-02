@@ -6,6 +6,7 @@ services:
       BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in the environment or .env}
       ADMIN: ${ADMIN:-}
       DATA_DIR: /app/data
+      WALLET_NUMBER: ${WALLET_NUMBER:-}
       YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:-}
       YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:-}
       YOOKASSA_RETURN_URL: ${YOOKASSA_RETURN_URL:-}
@@ -16,4 +17,4 @@ services:
 
 volumes:
   welcomebot_data:
-    name: welcomebot-data
+    name: privat-bot-data
