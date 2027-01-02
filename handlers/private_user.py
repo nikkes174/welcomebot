@@ -226,7 +226,8 @@ async def _continue_after_language(
     if user is None or not user.get("age_confirmed_at"):
         await _show_age_confirmation(message, language)
         return
-    await _show_format(message, language, user_id)
+    from handlers.crypto import show_methods
+    await show_methods(message, language)
 
 
 @router.message(CommandStart())
@@ -262,11 +263,8 @@ async def confirm_age(callback: types.CallbackQuery) -> None:
     language = user["language"]
     await private_storage.confirm_user_age(callback.from_user.id)
     await callback.answer()
-    await _show_format(
-        callback.message,
-        language,
-        callback.from_user.id,
-    )
+    from handlers.crypto import show_methods
+    await show_methods(callback.message, language)
 
 
 @router.callback_query(F.data == "age:secondary")
@@ -607,8 +605,5 @@ async def renew_subscription(callback: types.CallbackQuery) -> None:
     if not allowed:
         return
     await callback.answer()
-    await _show_format(
-        callback.message,
-        language,
-        callback.from_user.id,
-    )
+    from handlers.crypto import show_methods
+    await show_methods(callback.message, language)

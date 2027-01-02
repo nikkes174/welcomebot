@@ -7,6 +7,7 @@ from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
 
 from config import BOT_TOKEN
 from handlers.join_request import router as join_router
+from handlers.crypto import router as crypto_router
 from handlers.private_admin import router as private_admin_router
 from handlers.private_user import router as private_user_router
 from service.private_storage import initialize_private_storage
@@ -55,6 +56,7 @@ async def main() -> None:
     dispatcher.include_router(private_user_router)
     dispatcher.include_router(private_admin_router)
     dispatcher.include_router(join_router)
+    dispatcher.include_router(crypto_router)
 
     me = await bot.get_me()
     logging.info("Bot started: @%s (%s)", me.username, me.id)

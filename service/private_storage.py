@@ -21,7 +21,7 @@ LIFETIME_SCHEMA_MIGRATION_VERSION = "1"
 PAYMENT_PROVIDER_SCHEMA_MIGRATION_KEY = "private_payment_provider_schema_version"
 PAYMENT_PROVIDER_SCHEMA_MIGRATION_VERSION = "1"
 TARIFF_EDITABLE_FIELDS = frozenset(
-    {"name_ru", "name_en", "price_rub", "duration_days", "sort_order"}
+    {"name_ru", "name_en", "price_rub", "price_crypto", "duration_days", "sort_order"}
 )
 
 
@@ -729,6 +729,8 @@ async def initialize_private_storage() -> None:
                         f"ALTER TABLE private_tariffs ADD COLUMN {column} TEXT"
                     )
             _migrate_payment_provider_schema(connection)
+            from service.crypto_payments import migrate
+            migrate(connection)
             invite_link_columns = {
                 row["name"]
                 for row in connection.execute(
@@ -1043,6 +1045,9 @@ def _validate_field(field: str, value: Any) -> Any:
     if field in {"name_ru", "name_en"}:
         language_label = "на русском" if field == "name_ru" else "на английском"
         return _validate_name(value, language_label)
+    if field == "price_crypto":
+        from service.crypto_payments import parse_amount
+        return None if value is None else parse_amount(value)
     if field == "price_rub":
         _validate_price_rub(value)
     elif field == "duration_days":
@@ -1625,7 +1630,7 @@ async def _settle_private_order(
     paid_at: datetime | None,
     require_bound_payment: bool,
 ) -> dict[str, Any]:
-    if amount_column not in {"amount_stars", "amount_rub"}:
+    if amount_column not in {"amount_stars", "amount_rub", "amount_crypto"}:
         raise ValueError("Unsupported order amount column")
     if payment_column not in {"payment_charge_id", "payment_id"}:
         raise ValueError("Unsupported payment reference column")

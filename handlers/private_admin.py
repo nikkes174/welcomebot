@@ -25,6 +25,7 @@ EDITABLE_FIELDS = {
     "name_ru": "Название на русском",
     "name_en": "Название на английском",
     "price_rub": "Стоимость в рублях",
+    "price_crypto": "Стоимость в криптовалюте",
     "term": "Тип и длительность доступа",
     "sort_order": "Порядок отображения",
 }
@@ -190,6 +191,7 @@ async def _show_tariff(message: types.Message, tariff_id: int) -> None:
         f"<b>{escape(tariff['name_ru'])}</b>\n"
         f"Название EN: {escape(tariff['name_en'])}\n"
         f"Стоимость: {price}\n"
+        f"Криптовалюта: {escape(tariff.get('price_crypto') or 'Не задана')}\n"
         f"Доступ: {duration}\n"
         f"Порядок: {tariff['sort_order']}\n"
         f"Статус: {status}",

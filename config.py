@@ -112,3 +112,5 @@ def _optional_group_id(variable_name: str) -> Optional[int]:
 GROUP_BACK_ID = _optional_group_id("GROUP_BACK_ID")
 GROUP_SHOULDERS_ID = _optional_group_id("GROUP_SHOULDERS_ID")
 GROUP_ARMS_ID = _optional_group_id("GROUP_ARMS_ID")
+
+WALLET_NUMBER = os.getenv("WALLET_NUMBER", "").strip()

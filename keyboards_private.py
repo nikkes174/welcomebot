@@ -134,6 +134,8 @@ def private_admin_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for label, callback in (
         ("Тарифы", "private_admin:tariffs"),
+        ("Криптовалюта", "private_admin:crypto_currency"),
+        ("Сеть криптовалюты", "private_admin:crypto_network"),
         ("Фото приветственного экрана", "private_admin:photo"),
         ("Активные подписки", "private_admin:subscriptions"),
         ("История платежей", "private_admin:payments"),
@@ -214,6 +216,7 @@ def private_tariff_editor_keyboard(tariff: dict) -> InlineKeyboardMarkup:
         ("Название RU", "name_ru"),
         ("Название EN", "name_en"),
         ("Цена в ₽", "price_rub"),
+        ("Цена в криптовалюте", "price_crypto"),
         ("Тип / длительность", "term"),
         ("Порядок отображения", "sort_order"),
     )
@@ -308,3 +311,32 @@ def _truncate_utf16(value: str, max_units: int) -> str:
         result += char
         units += char_units
     return result
+
+
+def payment_method_keyboard(language: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="СБП" if language == "ru" else "SBP", callback_data="method:rub")],
+        [InlineKeyboardButton(text="Криптовалюта" if language == "ru" else "Cryptocurrency", callback_data="method:crypto")],
+    ])
+
+
+def crypto_tariff_keyboard(tariffs: list[dict], language: str, coin: str) -> InlineKeyboardMarkup:
+    rows = []
+    for tariff in tariffs:
+        if not tariff.get("price_crypto"):
+            continue
+        name = tariff["name_" + language]
+        period = ("Бессрочно" if language == "ru" else "Lifetime") if tariff["is_lifetime"] else f"{tariff['duration_days']} " + ("дн." if language == "ru" else "days")
+        rows.append([InlineKeyboardButton(
+            text=_truncate_utf16(f"{name} · {tariff['price_crypto']} {coin} · {period}", 64),
+            callback_data=f"crypto:buy:{tariff['tariff_id']}", style="success",
+            icon_custom_emoji_id=tariff.get("custom_emoji_id_" + language),
+        )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def crypto_paid_keyboard(order_id: str, language: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="Оплатил" if language == "ru" else "I've paid",
+        callback_data=f"crypto:paid:{order_id}", style="success",
+    )]])
