@@ -404,7 +404,8 @@ class PaymentService:
             )
 
         def call_sdk():
-            from yookassa import Configuration, Payment
+            from yookassa import Configuration
+            from service.yookassa_client import TimedPayment
 
             Configuration.account_id = shop_id
             Configuration.secret_key = secret_key
@@ -413,7 +414,7 @@ class PaymentService:
                 "find_payment": "find_one",
                 "cancel_payment": "cancel",
             }[method_name]
-            return getattr(Payment, sdk_method)(*args)
+            return getattr(TimedPayment, sdk_method)(*args)
 
         return await asyncio.to_thread(call_sdk)
 

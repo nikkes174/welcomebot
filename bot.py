@@ -24,6 +24,36 @@ logging.basicConfig(
 )
 
 
+async def journal_payment_updates(updates):
+    """Persist successful payments before polling can confirm their updates."""
+    async for update in updates:
+        message = update.message
+        if message and message.successful_payment and message.from_user:
+            payment = message.successful_payment
+            while True:
+                try:
+                    await private_subscription_service.record_successful_payment(
+                        payment.invoice_payload,
+                        user_id=message.from_user.id,
+                        currency=payment.currency,
+                        total_amount=payment.total_amount,
+                        payment_charge_id=payment.telegram_payment_charge_id,
+                        paid_at=message.date,
+                    )
+                    break
+                except Exception:
+                    logging.exception("Could not journal payment update %s", update.update_id)
+                    await asyncio.sleep(5)
+        yield update
+
+
+class PaymentDispatcher(Dispatcher):
+    @classmethod
+    async def _listen_updates(cls, *args, **kwargs):
+        async for update in journal_payment_updates(super()._listen_updates(*args, **kwargs)):
+            yield update
+
+
 async def on_startup(bot: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Выбрать язык / Start"),
@@ -53,7 +83,7 @@ async def on_startup(bot: Bot) -> None:
 async def main() -> None:
     await initialize_private_storage()
     bot = Bot(token=BOT_TOKEN)
-    dispatcher = Dispatcher(storage=MemoryStorage())
+    dispatcher = PaymentDispatcher(storage=MemoryStorage())
     dispatcher.include_router(private_user_router)
     dispatcher.include_router(private_admin_router)
     dispatcher.include_router(join_router)
@@ -77,9 +107,7 @@ async def main() -> None:
         await dispatcher.start_polling(
             bot,
             allowed_updates=sorted(allowed_updates),
-            # With task-per-update polling, getUpdates may acknowledge the
-            # payment before the handler has fsynced its recovery journal.
-            handle_as_tasks=False,
+            handle_as_tasks=True,
         )
     finally:
         await crypto_worker.stop()

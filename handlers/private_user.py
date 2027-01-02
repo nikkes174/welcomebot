@@ -243,10 +243,10 @@ async def start(message: types.Message) -> None:
 
 @router.callback_query(F.data.in_({"language:ru", "language:en"}))
 async def choose_language(callback: types.CallbackQuery) -> None:
+    await _answer_callback(callback)
     language = (callback.data or "").split(":", 1)[1]
     await _register_user(callback.from_user)
     await private_storage.set_user_language(callback.from_user.id, language)
-    await callback.answer()
     await _continue_after_language(
         callback.message,
         callback.from_user.id,
@@ -258,11 +258,11 @@ async def choose_language(callback: types.CallbackQuery) -> None:
 async def confirm_age(callback: types.CallbackQuery) -> None:
     user = await private_storage.get_user(callback.from_user.id)
     if user is None or not user.get("language_selected_at"):
-        await callback.answer("Сначала выберите язык.", show_alert=True)
+        await _answer_callback(callback, "Сначала выберите язык.", show_alert=True)
         return
     language = user["language"]
     await private_storage.confirm_user_age(callback.from_user.id)
-    await callback.answer()
+    await _answer_callback(callback)
     from handlers.crypto import show_methods
     await show_methods(callback.message, language)
 

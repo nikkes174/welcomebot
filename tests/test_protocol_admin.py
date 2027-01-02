@@ -529,7 +529,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(),
             ),
             patch.object(application_bot, "Bot", return_value=bot),
-            patch.object(application_bot, "Dispatcher", return_value=dispatcher),
+            patch.object(application_bot, "PaymentDispatcher", return_value=dispatcher),
             patch.object(application_bot, "on_startup", new=AsyncMock()),
             patch.object(
                 application_bot.private_subscription_service,
@@ -549,7 +549,7 @@ class ProtocolAdminTests(unittest.IsolatedAsyncioTestCase):
         ):
             await application_bot.main()
 
-        self.assertFalse(
+        self.assertTrue(
             dispatcher.start_polling.await_args.kwargs["handle_as_tasks"]
         )
 

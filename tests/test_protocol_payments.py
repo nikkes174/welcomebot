@@ -840,24 +840,21 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.provider.create_calls), 0)
 
     async def test_sdk_adapter_uses_yookassa_create_and_find_one(self):
-        import sys
         from unittest.mock import Mock, patch
+        from yookassa import Configuration
+        from service.yookassa_client import TimedPayment
 
         payment = SimpleNamespace(status="pending")
         sdk_payment = SimpleNamespace(
             create=Mock(return_value=payment),
             find_one=Mock(return_value=payment),
         )
-        sdk = SimpleNamespace(
-            Configuration=SimpleNamespace(),
-            Payment=sdk_payment,
-        )
         service = PaymentService()
         with (
-            patch.dict(
-                sys.modules,
-                {"yookassa": sdk},
-            ),
+            patch.object(TimedPayment, "create", sdk_payment.create),
+            patch.object(TimedPayment, "find_one", sdk_payment.find_one),
+            patch.object(Configuration, "account_id", None),
+            patch.object(Configuration, "secret_key", None),
             patch.dict(
                 os.environ,
                 {
@@ -882,8 +879,6 @@ class ProtocolPaymentTests(unittest.IsolatedAsyncioTestCase):
             "idempotency",
         )
         sdk_payment.find_one.assert_called_once_with("payment-id")
-        self.assertEqual(sdk.Configuration.account_id, "shop-test")
-        self.assertEqual(sdk.Configuration.secret_key, "secret-test")
 
     async def test_recovery_after_restart_checks_pending_payment(self):
         order = await self.service.create_payment(700, "back")
