@@ -1,11 +1,12 @@
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 
 from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
 
-from config import BOT_TOKEN
+from config import ADMINS, BOT_TOKEN
 from service.crypto_worker import crypto_worker
 from handlers.join_request import router as join_router
 from handlers.crypto import router as crypto_router
@@ -54,6 +55,16 @@ class PaymentDispatcher(Dispatcher):
             yield update
 
 
+class AdminEventIsolation(SimpleEventIsolation):
+    @asynccontextmanager
+    async def lock(self, key, **kwargs):
+        if key.user_id in ADMINS:
+            async with super().lock(key, **kwargs):
+                yield
+        else:
+            yield
+
+
 async def on_startup(bot: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Выбрать язык / Start"),
@@ -83,7 +94,9 @@ async def on_startup(bot: Bot) -> None:
 async def main() -> None:
     await initialize_private_storage()
     bot = Bot(token=BOT_TOKEN)
-    dispatcher = PaymentDispatcher(storage=MemoryStorage())
+    dispatcher = PaymentDispatcher(
+        storage=MemoryStorage(), events_isolation=AdminEventIsolation()
+    )
     dispatcher.include_router(private_user_router)
     dispatcher.include_router(private_admin_router)
     dispatcher.include_router(join_router)
