@@ -113,6 +113,223 @@ class CryptoPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await crypto.get_order(oid, 101))["coin"], "USDT")
         self.assertEqual((await crypto.get_order(oid, 101))["media_type"], "photo")
 
+    async def test_outbox_migration_preserves_rows_and_fails_exhausted_items(self):
+        oid = (
+            await crypto.create_order(
+                101,
+                self.tariff["tariff_id"],
+                "USDT",
+                "TRC20",
+                "wallet",
+            )
+        )["order_id"]
+
+        def create_legacy_outbox(db):
+            db.execute("DROP TABLE private_crypto_outbox")
+            db.execute(
+                """
+                CREATE TABLE private_crypto_outbox (
+                    order_id TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY(order_id, recipient)
+                )
+                """
+            )
+            db.executemany(
+                """
+                INSERT INTO private_crypto_outbox (
+                    order_id, recipient, state, attempts, next_at
+                )
+                VALUES (?, ?, 'pending', ?, 0)
+                """,
+                ((oid, "admin:900", 2), (oid, "admin:901", 5)),
+            )
+
+        storage._with_connection(create_legacy_outbox)
+        await storage.initialize_private_storage()
+
+        rows = storage._with_connection(
+            lambda db: {
+                row["recipient"]: dict(row)
+                for row in db.execute(
+                    """
+                    SELECT recipient, state, attempts, last_error
+                    FROM private_crypto_outbox WHERE order_id = ?
+                    """,
+                    (oid,),
+                )
+            }
+        )
+        self.assertEqual(rows["admin:900"]["state"], "pending")
+        self.assertEqual(rows["admin:900"]["attempts"], 2)
+        self.assertIsNone(rows["admin:900"]["last_error"])
+        self.assertEqual(rows["admin:901"]["state"], "failed")
+        self.assertEqual(rows["admin:901"]["attempts"], 5)
+        self.assertEqual(rows["admin:901"]["last_error"], "Maximum attempts reached")
+
+    async def test_forbidden_crypto_delivery_fails_once_and_appears_in_history(
+        self,
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from aiogram.exceptions import TelegramForbiddenError
+        from aiogram.methods import SendDocument, SendMessage
+        from handlers import private_admin
+        from service import crypto_worker as worker
+
+        oid = (
+            await crypto.create_order(
+                101,
+                self.tariff["tariff_id"],
+                "USDT",
+                "TRC20",
+                "wallet",
+            )
+        )["order_id"]
+        await crypto.accept_receipt(
+            oid,
+            101,
+            "doc",
+            "forbidden-unique",
+            "c" * 64,
+            "document",
+        )
+        bot = AsyncMock()
+        bot.send_message.side_effect = TelegramForbiddenError(
+            method=SendMessage(chat_id=101, text=""),
+            message="bot was blocked by the user",
+        )
+        bot.send_document.side_effect = TelegramForbiddenError(
+            method=SendDocument(chat_id=900, document="doc"),
+            message="bot was blocked by the administrator",
+        )
+
+        with patch.object(worker, "ADMINS", [900]), patch.object(
+            worker.subscriptions,
+            "create_invite_link",
+            AsyncMock(return_value="https://t.me/+test"),
+        ):
+            await worker.process_crypto_notifications(bot)
+            access_until = (await storage.get_subscription(101))["expires_at"]
+            await worker.process_crypto_notifications(bot)
+        self.assertEqual(
+            (await storage.get_subscription(101))["expires_at"],
+            access_until,
+        )
+
+        bot.send_message.assert_awaited_once()
+        bot.send_document.assert_awaited_once()
+        row = (await storage.list_payment_history())[0]
+        self.assertIn("user=failed", row["crypto_notification_status"])
+        self.assertIn("admin:900=failed", row["crypto_notification_status"])
+        self.assertIn("TelegramForbiddenError", row["crypto_notification_error"])
+        self.assertIn(
+            "bot was blocked by the administrator",
+            row["crypto_notification_error"],
+        )
+        self.assertNotIn(
+            oid,
+            [item["order_id"] for item in await crypto.pending_orders()],
+        )
+
+        callback = SimpleNamespace(
+            data="private_admin:payments",
+            from_user=SimpleNamespace(id=900),
+            message=SimpleNamespace(
+                chat=SimpleNamespace(type="private"),
+                answer=AsyncMock(),
+            ),
+            answer=AsyncMock(),
+        )
+        with patch.object(private_admin, "ADMINS", [900]):
+            await private_admin.payment_history(callback)
+        history_text = "\n".join(
+            call.args[0]
+            for call in callback.message.answer.await_args_list
+            if call.args
+        )
+        self.assertIn("Криптоуведомления:", history_text)
+        self.assertIn("админу 900 — ошибка доставки", history_text)
+        self.assertIn("Ошибка криптоуведомления:", history_text)
+        self.assertIn("TelegramForbiddenError", history_text)
+
+    async def test_transient_crypto_delivery_stops_after_five_attempts(self):
+        from unittest.mock import AsyncMock, patch
+
+        from aiogram.exceptions import TelegramBadRequest
+        from aiogram.methods import SendDocument
+        from service import crypto_worker as worker
+
+        oid = (
+            await crypto.create_order(
+                101,
+                self.tariff["tariff_id"],
+                "USDT",
+                "TRC20",
+                "wallet",
+            )
+        )["order_id"]
+        await crypto.accept_receipt(
+            oid,
+            101,
+            "doc",
+            "retry-unique",
+            "d" * 64,
+            "document",
+        )
+        bot = AsyncMock()
+        bot.send_document.side_effect = TelegramBadRequest(
+            method=SendDocument(chat_id=900, document="doc"),
+            message="temporary rejection",
+        )
+
+        with patch.object(worker, "ADMINS", [900]), patch.object(
+            worker.subscriptions,
+            "create_invite_link",
+            AsyncMock(return_value="https://t.me/+test"),
+        ):
+            for attempt in range(crypto.MAX_CRYPTO_NOTIFICATION_ATTEMPTS):
+                await worker.process_crypto_notifications(bot)
+                if attempt + 1 < crypto.MAX_CRYPTO_NOTIFICATION_ATTEMPTS:
+                    storage._with_connection(
+                        lambda db: db.execute(
+                            """
+                            UPDATE private_crypto_outbox SET next_at=0
+                            WHERE order_id=? AND recipient='admin:900'
+                            """,
+                            (oid,),
+                        )
+                    )
+            await worker.process_crypto_notifications(bot)
+
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(
+            bot.send_document.await_count,
+            crypto.MAX_CRYPTO_NOTIFICATION_ATTEMPTS,
+        )
+        row = storage._with_connection(
+            lambda db: dict(
+                db.execute(
+                    """
+                    SELECT state, attempts, last_error
+                    FROM private_crypto_outbox
+                    WHERE order_id=? AND recipient='admin:900'
+                    """,
+                    (oid,),
+                ).fetchone()
+            )
+        )
+        self.assertEqual(row["state"], "failed")
+        self.assertEqual(
+            row["attempts"],
+            crypto.MAX_CRYPTO_NOTIFICATION_ATTEMPTS,
+        )
+        self.assertIn("temporary rejection", row["last_error"])
+
     async def test_concurrent_worker_sends_document_once_and_retries_rejection(self):
         import asyncio
         from unittest.mock import AsyncMock, patch
@@ -155,6 +372,9 @@ class CryptoPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_photo.await_count, 1)
         bot.send_document.assert_not_awaited()
         self.assertEqual(await crypto.delivery_state(oid, "user"), "uncertain")
+        history_row = (await storage.list_payment_history())[0]
+        self.assertIn("user=uncertain", history_row["crypto_notification_status"])
+        self.assertIn("TimeoutError", history_row["crypto_notification_error"])
 
     async def test_receipt_router_is_private_only(self):
         from aiogram.types import Message, Chat, CallbackQuery, User

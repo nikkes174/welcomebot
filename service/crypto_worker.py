@@ -7,11 +7,20 @@ import time
 from html import escape
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
 from config import ADMINS
 from keyboards_private import access_link_keyboard
 from service import private_storage as storage, crypto_payments as crypto
 from service.private_subscriptions import private_subscription_service as subscriptions, private_payment_success_text
+
+
+def _notification_error(error):
+    return f"{type(error).__name__}: {error}"[:500]
+
 
 async def index_legacy_receipts(bot):
     async def index_one(item):
@@ -34,14 +43,60 @@ async def _deliver(bot, item, token, recipient, send):
     try:
         await asyncio.wait_for(send(), timeout=45)
     except TelegramRetryAfter as exc:
-        await crypto.finish_delivery(oid, recipient, token, "pending", exc.retry_after + 1)
-    except (TelegramBadRequest, TelegramForbiddenError):
-        logging.exception("Telegram rejected crypto delivery %s / %s", oid, recipient)
-        await crypto.finish_delivery(oid, recipient, token, "pending", 300)
-    except Exception:
+        await crypto.finish_delivery(
+            oid,
+            recipient,
+            token,
+            "pending",
+            exc.retry_after + 1,
+            error=_notification_error(exc),
+        )
+    except TelegramForbiddenError as exc:
+        error = _notification_error(exc)
+        logging.error(
+            "Telegram permanently rejected crypto delivery %s / %s: %s",
+            oid,
+            recipient,
+            error,
+        )
+        await crypto.finish_delivery(
+            oid,
+            recipient,
+            token,
+            "failed",
+            error=error,
+        )
+    except TelegramBadRequest as exc:
+        logging.warning(
+            "Telegram rejected crypto delivery %s / %s: %s",
+            oid,
+            recipient,
+            _notification_error(exc),
+        )
+        await crypto.finish_delivery(
+            oid,
+            recipient,
+            token,
+            "pending",
+            300,
+            error=_notification_error(exc),
+        )
+    except Exception as exc:
         # A network timeout can happen after Telegram accepted the message.
-        logging.exception("Crypto delivery outcome uncertain %s / %s", oid, recipient)
-        await crypto.finish_delivery(oid, recipient, token, "uncertain")
+        error = _notification_error(exc)
+        logging.exception(
+            "Crypto delivery outcome uncertain %s / %s: %s",
+            oid,
+            recipient,
+            error,
+        )
+        await crypto.finish_delivery(
+            oid,
+            recipient,
+            token,
+            "uncertain",
+            error=error,
+        )
     else:
         await crypto.finish_delivery(oid, recipient, token, "sent")
         return True
@@ -73,7 +128,8 @@ async def process_crypto_notifications(bot: Bot):
                 item["access_until"] = sub["expires_at"]
             if (not item["user_sent"] and not item["invite_abandoned"]
                     and item["invite_next_at"] <= time.time()
-                    and await crypto.delivery_state(oid, "user") != "uncertain"):
+                    and await crypto.delivery_state(oid, "user")
+                    not in {"failed", "uncertain"}):
                 lang = await storage.get_user_language(item["user_id"])
                 link = item["invite_link"]
                 if not link:
@@ -112,13 +168,20 @@ async def process_crypto_notifications(bot: Bot):
                     if await crypto.admin_received(oid, admin_id):
                         continue
                     recipient = f"admin:{admin_id}"
+                    if await crypto.delivery_state(oid, recipient) in {
+                        "failed",
+                        "uncertain",
+                    }:
+                        continue
                     method = bot.send_document if item["media_type"] == "document" else bot.send_photo
                     if await _deliver(bot, item, token, recipient, lambda: method(
                             admin_id, item["file_id"], caption=caption, parse_mode="HTML")):
                         await crypto.mark_admin_received(oid, admin_id)
                 if not ADMINS or all([
                     await crypto.admin_received(oid, aid) or
-                    await crypto.delivery_state(oid, f"admin:{aid}") == "uncertain" for aid in ADMINS
+                    await crypto.delivery_state(oid, f"admin:{aid}")
+                    in {"failed", "uncertain"}
+                    for aid in ADMINS
                 ]):
                     await crypto.mark_sent(oid, "admin_sent")
         except Exception:

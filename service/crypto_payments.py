@@ -8,6 +8,9 @@ from decimal import Decimal, InvalidOperation
 from service import private_storage as storage
 
 
+MAX_CRYPTO_NOTIFICATION_ATTEMPTS = 5
+
+
 def parse_amount(value: str) -> str:
     value = value.strip().replace(",", ".")
     if len(value) > 40 or not value or any(c not in "0123456789." for c in value):
@@ -93,8 +96,28 @@ def migrate(connection):
     connection.execute("""CREATE TABLE IF NOT EXISTS private_crypto_outbox (
         order_id TEXT NOT NULL, recipient TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-        next_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(order_id, recipient)
+        next_at REAL NOT NULL DEFAULT 0, last_error TEXT,
+        PRIMARY KEY(order_id, recipient)
     )""")
+    outbox_columns = {
+        row["name"]
+        for row in connection.execute(
+            "PRAGMA table_info(private_crypto_outbox)"
+        )
+    }
+    if "last_error" not in outbox_columns:
+        connection.execute(
+            "ALTER TABLE private_crypto_outbox ADD COLUMN last_error TEXT"
+        )
+    connection.execute(
+        """
+        UPDATE private_crypto_outbox
+        SET state = 'failed',
+            last_error = COALESCE(last_error, 'Maximum attempts reached')
+        WHERE state = 'pending' AND attempts >= ?
+        """,
+        (MAX_CRYPTO_NOTIFICATION_ATTEMPTS,),
+    )
 
 
 async def create_order(user_id, tariff_id, currency, network, wallet):
@@ -183,7 +206,7 @@ async def pending_orders():
             WHERE o.currency='CRYPTO' AND (o.status='receipt_ready' OR
             (o.status='paid' AND (r.admin_sent=0 OR (r.user_sent=0 AND r.invite_abandoned=0 AND NOT EXISTS (
                 SELECT 1 FROM private_crypto_outbox b WHERE b.order_id=o.order_id
-                AND b.recipient='user' AND b.state='uncertain')))))""")
+                AND b.recipient='user' AND b.state IN ('failed', 'uncertain'))))))""")
     ])
 
 
@@ -292,9 +315,20 @@ async def begin_delivery(order_id, recipient, token):
                 return False
             db.execute("""INSERT OR IGNORE INTO private_crypto_outbox(order_id,recipient)
                 VALUES (?,?)""", (order_id, recipient))
-            changed = db.execute("""UPDATE private_crypto_outbox SET state='sending',attempts=attempts+1
-                WHERE order_id=? AND recipient=? AND state='pending' AND next_at<=?""",
-                (order_id, recipient, time.time())).rowcount
+            changed = db.execute(
+                """
+                UPDATE private_crypto_outbox
+                SET state = 'sending', attempts = attempts + 1
+                WHERE order_id = ? AND recipient = ? AND state = 'pending'
+                  AND next_at <= ? AND attempts < ?
+                """,
+                (
+                    order_id,
+                    recipient,
+                    time.time(),
+                    MAX_CRYPTO_NOTIFICATION_ATTEMPTS,
+                ),
+            ).rowcount
             db.commit()
             return changed == 1
         except BaseException:
@@ -303,14 +337,56 @@ async def begin_delivery(order_id, recipient, token):
     return await asyncio.to_thread(storage._with_connection, operation)
 
 
-async def finish_delivery(order_id, recipient, token, state, delay=0):
-    if state not in {"sent", "pending", "uncertain"}:
+async def finish_delivery(
+    order_id,
+    recipient,
+    token,
+    state,
+    delay=0,
+    error=None,
+):
+    if state not in {"sent", "pending", "uncertain", "failed"}:
         raise ValueError("Invalid delivery state")
+
     def operation(db):
-        db.execute("""UPDATE private_crypto_outbox SET state=?,next_at=?
-            WHERE order_id=? AND recipient=? AND state='sending' AND EXISTS (
-                SELECT 1 FROM private_crypto_receipts WHERE order_id=? AND lease_token=?)""",
-            (state, time.time()+delay, order_id, recipient, order_id, token))
+        now = time.time()
+        return db.execute(
+            """
+            UPDATE private_crypto_outbox
+            SET state = CASE
+                    WHEN ? = 'pending' AND attempts >= ? THEN 'failed'
+                    ELSE ?
+                END,
+                next_at = CASE
+                    WHEN ? = 'pending' AND attempts >= ? THEN next_at
+                    ELSE ?
+                END,
+                last_error = CASE
+                    WHEN ? = 'sent' THEN NULL
+                    ELSE ?
+                END
+            WHERE order_id = ? AND recipient = ? AND state = 'sending'
+              AND EXISTS (
+                    SELECT 1 FROM private_crypto_receipts
+                    WHERE order_id = ? AND lease_token = ?
+              )
+            """,
+            (
+                state,
+                MAX_CRYPTO_NOTIFICATION_ATTEMPTS,
+                state,
+                state,
+                MAX_CRYPTO_NOTIFICATION_ATTEMPTS,
+                now + delay,
+                state,
+                str(error)[:500] if error is not None else None,
+                order_id,
+                recipient,
+                order_id,
+                token,
+            ),
+        ).rowcount == 1
+
     await asyncio.to_thread(storage._with_connection, operation)
 
 

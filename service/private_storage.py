@@ -2665,6 +2665,23 @@ async def list_payment_history(
                    n.attempts AS notification_attempts,
                    n.last_error AS notification_error,
                    r.currency AS crypto_coin,
+                   (
+                       SELECT group_concat(
+                           b.recipient || '=' || b.state,
+                           '; '
+                       )
+                       FROM private_crypto_outbox b
+                       WHERE b.order_id = o.order_id
+                   ) AS crypto_notification_status,
+                   (
+                       SELECT group_concat(
+                           b.recipient || ': ' || b.last_error,
+                           char(10)
+                       )
+                       FROM private_crypto_outbox b
+                       WHERE b.order_id = o.order_id
+                         AND b.last_error IS NOT NULL
+                   ) AS crypto_notification_error,
                    EXISTS(
                        SELECT 1 FROM private_crypto_outbox b
                        WHERE b.order_id = o.order_id

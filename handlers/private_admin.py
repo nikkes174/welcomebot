@@ -51,6 +51,13 @@ PAYMENT_NOTIFICATION_STATUS_NAMES = {
     "failed": "Ошибка доставки",
     "uncertain": "Результат неизвестен",
 }
+CRYPTO_NOTIFICATION_STATUS_NAMES = {
+    "pending": "ожидает отправки",
+    "sending": "отправляется",
+    "sent": "отправлено",
+    "failed": "ошибка доставки",
+    "uncertain": "результат неизвестен",
+}
 ADMIN_LIST_PAGE_SIZE = 20
 
 
@@ -791,6 +798,29 @@ async def payment_history(callback: types.CallbackQuery) -> None:
             details.append(
                 "Доставка в Telegram не подтверждена. "
                 "Проверь вручную перед повторной отправкой."
+            )
+        crypto_notification_status = row.get("crypto_notification_status")
+        if row["currency"] == "CRYPTO" and crypto_notification_status:
+            statuses = []
+            for item in crypto_notification_status.split("; "):
+                recipient, separator, state = item.rpartition("=")
+                if not separator:
+                    continue
+                if recipient == "user":
+                    recipient_name = "пользователю"
+                elif recipient.startswith("admin:"):
+                    recipient_name = f"админу {recipient.removeprefix('admin:')}"
+                else:
+                    recipient_name = recipient
+                status_name = CRYPTO_NOTIFICATION_STATUS_NAMES.get(state, state)
+                statuses.append(f"{recipient_name} — {status_name}")
+            if statuses:
+                details.append("Криптоуведомления: " + "; ".join(statuses))
+        crypto_notification_error = row.get("crypto_notification_error")
+        if row["currency"] == "CRYPTO" and crypto_notification_error:
+            details.append(
+                "Ошибка криптоуведомления: "
+                f"{crypto_notification_error[:1500].replace(chr(10), '; ')}"
             )
         details.append(f"Дата оплаты: {paid_at}")
         notification_status = row.get("notification_status")
