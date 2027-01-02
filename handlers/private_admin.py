@@ -42,6 +42,7 @@ PAYMENT_STATUS_NAMES = {
     "canceled": "Отменён",
     "failed": "Не прошёл",
     "review": "Требует проверки",
+    "receipt_ready": "Чек получен, активация ожидается",
 }
 ADMIN_LIST_PAGE_SIZE = 20
 
@@ -755,22 +756,30 @@ async def payment_history(callback: types.CallbackQuery) -> None:
             if row["is_lifetime"]
             else f"{row['duration_days']} дн."
         )
-        amount = (
-            format_rubles(row["amount_rub"])
-            if row["amount_rub"] is not None
-            else f"{row['amount_stars']} XTR"
-        )
+        if row["currency"] == "CRYPTO":
+            amount = f"{row['amount_crypto']} {row['crypto_coin'] or '—'}"
+            method = "Криптовалюта"
+            status = ("Доступ активирован, чек получен; поступление средств не проверено"
+                      if row["status"] == "paid" else PAYMENT_STATUS_NAMES.get(row["status"], row["status"]))
+        elif row["currency"] == "RUB":
+            amount = format_rubles(row["amount_rub"])
+            method = "СБП / ЮКасса"
+            status = PAYMENT_STATUS_NAMES.get(row["status"], row["status"])
+        else:
+            amount = f"{row['amount_stars']} XTR"
+            method = "Telegram Stars (архив)"
+            status = PAYMENT_STATUS_NAMES.get(row["status"], row["status"])
         blocks.append(
             "\n".join(
                 (
                     _person_label(row),
                     f"Тариф: {row['tariff_name_ru']}",
                     f"Стоимость: {amount}",
+                    f"Способ оплаты: {method}",
                     f"Длительность: {duration}",
-                    (
-                        "Статус: "
-                        f"{PAYMENT_STATUS_NAMES.get(row['status'], row['status'])}"
-                    ),
+                    f"Статус: {status}",
+                    *(("Доставка в Telegram не подтверждена. Проверь вручную перед повторной отправкой.",)
+                      if row.get("crypto_delivery_uncertain") else ()),
                     f"Дата оплаты: {paid_at}",
                 )
             )

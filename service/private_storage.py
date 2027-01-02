@@ -1811,6 +1811,12 @@ async def _settle_private_order(
                 "SELECT * FROM private_subscriptions WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
+            if currency == "CRYPTO" and subscription is not None:
+                connection.execute(
+                    """UPDATE private_crypto_receipts SET access_until=?, access_snapshot_set=1
+                    WHERE order_id=? AND access_snapshot_set=0""",
+                    (subscription["expires_at"], order_id),
+                )
             connection.commit()
             return {
                 "accepted": True,
@@ -2486,9 +2492,12 @@ async def list_payment_history(
     def operation(connection: sqlite3.Connection):
         rows = connection.execute(
             """
-            SELECT o.*, u.username, u.display_name
+            SELECT o.*, u.username, u.display_name, r.currency AS crypto_coin,
+                EXISTS(SELECT 1 FROM private_crypto_outbox b
+                       WHERE b.order_id=o.order_id AND b.state='uncertain') AS crypto_delivery_uncertain
             FROM private_orders o
             LEFT JOIN private_users u ON u.user_id = o.user_id
+            LEFT JOIN private_crypto_receipts r ON r.order_id = o.order_id
             ORDER BY o.created_at DESC, o.order_id DESC
             LIMIT ?
             OFFSET ?

@@ -1,5 +1,7 @@
 """Manual crypto receipts and subscription settlement."""
 import asyncio
+import sqlite3
+import time
 import uuid
 from decimal import Decimal, InvalidOperation
 
@@ -63,6 +65,30 @@ def migrate(connection):
         PRIMARY KEY(order_id, admin_id)
     )""")
 
+    receipt_columns = {r["name"] for r in connection.execute("PRAGMA table_info(private_crypto_receipts)")}
+    for name, definition in {
+        "content_sha256": "TEXT",
+        "hash_checked": "INTEGER NOT NULL DEFAULT 0",
+        "media_type": "TEXT NOT NULL DEFAULT 'photo'",
+        "invite_link": "TEXT",
+        "lease_token": "TEXT",
+        "lease_until": "REAL",
+        "access_until": "TEXT",
+        "access_snapshot_set": "INTEGER NOT NULL DEFAULT 0",
+    }.items():
+        if name not in receipt_columns:
+            connection.execute(f"ALTER TABLE private_crypto_receipts ADD COLUMN {name} {definition}")
+    connection.execute("""CREATE UNIQUE INDEX IF NOT EXISTS ux_crypto_receipt_sha256
+        ON private_crypto_receipts(content_sha256) WHERE content_sha256 IS NOT NULL""")
+    connection.execute("""CREATE TABLE IF NOT EXISTS private_crypto_waiting (
+        user_id INTEGER PRIMARY KEY, order_id TEXT NOT NULL UNIQUE
+    )""")
+    connection.execute("""CREATE TABLE IF NOT EXISTS private_crypto_outbox (
+        order_id TEXT NOT NULL, recipient TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        next_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(order_id, recipient)
+    )""")
+
 
 async def create_order(user_id, tariff_id, currency, network, wallet):
     if not currency or not network or not wallet:
@@ -98,14 +124,15 @@ async def create_order(user_id, tariff_id, currency, network, wallet):
 async def get_order(order_id, user_id):
     def operation(db):
         row = db.execute("""SELECT o.*,r.file_id,r.file_unique_id,r.network,r.wallet,r.currency AS coin,
-            r.admin_sent,r.user_sent FROM private_orders o JOIN private_crypto_receipts r USING(order_id)
+            r.admin_sent,r.user_sent,r.media_type,r.invite_link,r.access_until,r.access_snapshot_set FROM private_orders o JOIN private_crypto_receipts r USING(order_id)
             WHERE o.order_id=? AND o.user_id=? AND o.currency='CRYPTO'""", (order_id,user_id)).fetchone()
         return dict(row) if row else None
     return await asyncio.to_thread(storage._with_connection, operation)
 
 
-async def accept_receipt(order_id, user_id, file_id, unique_id):
-    if not file_id or not unique_id:
+async def accept_receipt(order_id, user_id, file_id, unique_id, content_sha256, media_type):
+    if (not file_id or not unique_id or media_type not in {"photo", "document"}
+            or len(content_sha256) != 64 or any(c not in "0123456789abcdef" for c in content_sha256)):
         raise ValueError("Нет изображения.")
     def operation(db):
         db.execute("BEGIN IMMEDIATE")
@@ -114,9 +141,13 @@ async def accept_receipt(order_id, user_id, file_id, unique_id):
                 WHERE o.order_id=? AND o.user_id=? AND o.currency='CRYPTO'""", (order_id,user_id)).fetchone()
             if not row or row["status"] != "pending":
                 raise ValueError("Заказ уже обработан или недоступен.")
-            db.execute("UPDATE private_crypto_receipts SET file_id=?,file_unique_id=? WHERE order_id=?",
-                       (file_id,unique_id,order_id))
-            # Receipt and activation are committed together by the shared settlement transaction.
+            if db.execute("""SELECT 1 FROM private_crypto_receipts
+                    WHERE file_id<>'' AND hash_checked=0 LIMIT 1""").fetchone():
+                raise LegacyReceiptsPending()
+            db.execute("UPDATE private_crypto_receipts SET file_id=?,file_unique_id=?,content_sha256=?,media_type=?,hash_checked=1 WHERE order_id=?",
+                       (file_id,unique_id,content_sha256,media_type,order_id))
+            # The worker settles this persisted receipt after a restart as well.
+            db.execute("DELETE FROM private_crypto_waiting WHERE user_id=? AND order_id=?", (user_id, order_id))
             db.execute("UPDATE private_orders SET status='receipt_ready' WHERE order_id=?", (order_id,))
             db.commit()
         except Exception:
@@ -124,7 +155,7 @@ async def accept_receipt(order_id, user_id, file_id, unique_id):
             raise
     try:
         await asyncio.to_thread(storage._with_connection, operation)
-    except __import__('sqlite3').IntegrityError as exc:
+    except sqlite3.IntegrityError as exc:
         raise ValueError("Этот скриншот уже использован.") from exc
 
 
@@ -143,7 +174,7 @@ async def settle(order_id, user_id):
 async def pending_orders():
     return await asyncio.to_thread(storage._with_connection, lambda db: [
         dict(r) for r in db.execute("""SELECT o.*,r.file_id,r.file_unique_id,r.currency AS coin,
-            r.network,r.admin_sent,r.user_sent FROM private_orders o JOIN private_crypto_receipts r USING(order_id)
+            r.network,r.media_type,r.invite_link,r.access_until,r.access_snapshot_set,r.admin_sent,r.user_sent,r.media_type,r.invite_link,r.access_until,r.access_snapshot_set FROM private_orders o JOIN private_crypto_receipts r USING(order_id)
             WHERE o.currency='CRYPTO' AND (o.status='receipt_ready' OR
             (o.status='paid' AND (r.admin_sent=0 OR r.user_sent=0)))""")
     ])
@@ -166,3 +197,149 @@ async def mark_admin_received(order_id, admin_id):
     await asyncio.to_thread(storage._with_connection, lambda db: db.execute(
         "INSERT OR IGNORE INTO private_crypto_admin_deliveries(order_id, admin_id) VALUES (?,?)",
         (order_id, admin_id)))
+
+
+async def wait_for_receipt(order_id, user_id):
+    def operation(db):
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute("""SELECT 1 FROM private_orders WHERE order_id=? AND user_id=?
+                AND currency='CRYPTO' AND status='pending'""", (order_id, user_id)).fetchone()
+            if not row:
+                db.rollback()
+                return False
+            db.execute("""INSERT INTO private_crypto_waiting(user_id,order_id) VALUES (?,?)
+                ON CONFLICT(user_id) DO UPDATE SET order_id=excluded.order_id""", (user_id, order_id))
+            db.commit()
+            return True
+        except BaseException:
+            db.rollback()
+            raise
+    return await asyncio.to_thread(storage._with_connection, operation)
+
+
+async def waiting_order(user_id):
+    def operation(db):
+        row = db.execute("""SELECT w.order_id FROM private_crypto_waiting w
+            JOIN private_orders o ON o.order_id=w.order_id AND o.user_id=w.user_id
+            WHERE w.user_id=? AND o.currency='CRYPTO' AND o.status='pending'""", (user_id,)).fetchone()
+        return row[0] if row else None
+    return await asyncio.to_thread(storage._with_connection, operation)
+
+
+async def claim_order(order_id):
+    token = uuid.uuid4().hex
+    def operation(db):
+        now = time.time()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            changed = db.execute("""UPDATE private_crypto_receipts SET lease_token=?,lease_until=?
+                WHERE order_id=? AND (lease_until IS NULL OR lease_until<?)""",
+                (token, now + 180, order_id, now)).rowcount
+            if changed:
+                # A send interrupted by a crash may already have reached Telegram.
+                db.execute("""UPDATE private_crypto_outbox SET state='uncertain'
+                    WHERE order_id=? AND state='sending'""", (order_id,))
+            db.commit()
+            return token if changed else None
+        except BaseException:
+            db.rollback()
+            raise
+    return await asyncio.to_thread(storage._with_connection, operation)
+
+
+async def renew_claim(order_id, token):
+    def operation(db):
+        return db.execute("""UPDATE private_crypto_receipts SET lease_until=?
+            WHERE order_id=? AND lease_token=? AND lease_until>?""",
+            (time.time() + 180, order_id, token, time.time())).rowcount == 1
+    return await asyncio.to_thread(storage._with_connection, operation)
+
+
+async def release_claim(order_id, token):
+    await asyncio.to_thread(storage._with_connection, lambda db: db.execute(
+        "UPDATE private_crypto_receipts SET lease_token=NULL,lease_until=NULL WHERE order_id=? AND lease_token=?",
+        (order_id, token)))
+
+
+async def save_delivery_data(order_id, token, *, link=None, expiry=None, snapshot=False):
+    def operation(db):
+        if link is not None:
+            return db.execute("""UPDATE private_crypto_receipts SET invite_link=?
+                WHERE order_id=? AND lease_token=?""", (link, order_id, token)).rowcount == 1
+        if snapshot:
+            return db.execute("""UPDATE private_crypto_receipts SET access_until=?,access_snapshot_set=1
+                WHERE order_id=? AND lease_token=? AND access_snapshot_set=0""",
+                (expiry, order_id, token)).rowcount == 1
+    return await asyncio.to_thread(storage._with_connection, operation)
+
+
+async def begin_delivery(order_id, recipient, token):
+    def operation(db):
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            lease = db.execute("""SELECT 1 FROM private_crypto_receipts WHERE order_id=?
+                AND lease_token=? AND lease_until>?""", (order_id, token, time.time())).fetchone()
+            if not lease:
+                db.rollback()
+                return False
+            db.execute("""INSERT OR IGNORE INTO private_crypto_outbox(order_id,recipient)
+                VALUES (?,?)""", (order_id, recipient))
+            changed = db.execute("""UPDATE private_crypto_outbox SET state='sending',attempts=attempts+1
+                WHERE order_id=? AND recipient=? AND state='pending' AND next_at<=?""",
+                (order_id, recipient, time.time())).rowcount
+            db.commit()
+            return changed == 1
+        except BaseException:
+            db.rollback()
+            raise
+    return await asyncio.to_thread(storage._with_connection, operation)
+
+
+async def finish_delivery(order_id, recipient, token, state, delay=0):
+    if state not in {"sent", "pending", "uncertain"}:
+        raise ValueError("Invalid delivery state")
+    def operation(db):
+        db.execute("""UPDATE private_crypto_outbox SET state=?,next_at=?
+            WHERE order_id=? AND recipient=? AND state='sending' AND EXISTS (
+                SELECT 1 FROM private_crypto_receipts WHERE order_id=? AND lease_token=?)""",
+            (state, time.time()+delay, order_id, recipient, order_id, token))
+    await asyncio.to_thread(storage._with_connection, operation)
+
+
+async def delivery_state(order_id, recipient):
+    def operation(db):
+        row = db.execute("SELECT state FROM private_crypto_outbox WHERE order_id=? AND recipient=?",
+                         (order_id, recipient)).fetchone()
+        return row[0] if row else None
+    return await asyncio.to_thread(storage._with_connection, operation)
+
+
+class LegacyReceiptsPending(Exception):
+    """Historical receipts must be indexed before accepting new ones."""
+
+
+async def legacy_receipts():
+    return await asyncio.to_thread(storage._with_connection, lambda db: [
+        dict(r) for r in db.execute("""SELECT order_id,file_id FROM private_crypto_receipts
+            WHERE file_id<>'' AND hash_checked=0 LIMIT 5""")
+    ])
+
+
+async def index_legacy_receipt(order_id, digest):
+    def operation(db):
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            existing = db.execute("""SELECT order_id FROM private_crypto_receipts
+                WHERE content_sha256=?""", (digest,)).fetchone()
+            if existing and existing[0] != order_id:
+                # Historical duplicates are retained without changing their orders.
+                db.execute("UPDATE private_crypto_receipts SET hash_checked=1 WHERE order_id=?", (order_id,))
+            else:
+                db.execute("""UPDATE private_crypto_receipts SET content_sha256=?,hash_checked=1
+                    WHERE order_id=? AND hash_checked=0""", (digest, order_id))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    await asyncio.to_thread(storage._with_connection, operation)
