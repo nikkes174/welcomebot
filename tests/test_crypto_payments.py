@@ -118,7 +118,7 @@ class CryptoPaymentTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock, patch
         from aiogram.exceptions import TelegramBadRequest
         from aiogram.methods import SendDocument
-        from handlers import crypto as handler
+        from service import crypto_worker as handler
         oid = (await crypto.create_order(101, self.tariff["tariff_id"], "USDT", "TRC20", "wallet"))["order_id"]
         await crypto.accept_receipt(oid, 101, "doc", "unique", "1"*64, "document")
         bot = AsyncMock()
@@ -142,7 +142,7 @@ class CryptoPaymentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_photo_delivery_and_uncertain_send_does_not_repeat(self):
         from unittest.mock import AsyncMock, patch
-        from handlers import crypto as handler
+        from service import crypto_worker as handler
         oid = (await crypto.create_order(101, self.tariff["tariff_id"], "USDT", "TRC20", "wallet"))["order_id"]
         await crypto.accept_receipt(oid, 101, "photo", "unique", "2"*64, "photo")
         bot = AsyncMock()
@@ -174,8 +174,65 @@ class CryptoPaymentTests(unittest.IsolatedAsyncioTestCase):
         storage._with_connection(lambda db: db.execute(
             "UPDATE private_crypto_receipts SET content_sha256=NULL,hash_checked=0 WHERE order_id=?", (old,)))
         new = (await crypto.create_order(102, self.tariff["tariff_id"], "USDT", "TRC20", "wallet"))["order_id"]
-        with self.assertRaises(crypto.LegacyReceiptsPending):
-            await crypto.accept_receipt(new, 102, "new-file", "new-id", "a"*64, "document")
+        await crypto.record_index_failure(old, "TelegramBadRequest")
+        await crypto.accept_receipt(new, 102, "new-file", "new-id", "b"*64, "document")
+        self.assertEqual(await crypto.legacy_receipts(), [])
         await crypto.index_legacy_receipt(old, "a"*64)
+        third = (await crypto.create_order(102, self.tariff["tariff_id"], "USDT", "TRC20", "wallet"))["order_id"]
         with self.assertRaises(ValueError):
-            await crypto.accept_receipt(new, 102, "new-file", "new-id", "a"*64, "document")
+            await crypto.accept_receipt(third, 102, "another", "another-id", "a"*64, "photo")
+
+    async def test_failed_index_does_not_block_other_receipts(self):
+        from unittest.mock import AsyncMock
+        from service import crypto_worker as worker
+        old = (await crypto.create_order(101, self.tariff["tariff_id"], "USDT", "TRC20", "wallet"))["order_id"]
+        await crypto.accept_receipt(old, 101, "old", "old-id", "a"*64, "photo")
+        storage._with_connection(lambda db: db.execute(
+            "UPDATE private_crypto_receipts SET content_sha256=NULL,hash_checked=0 WHERE order_id=?", (old,)))
+        bot = AsyncMock()
+        bot.download.side_effect = RuntimeError("unavailable")
+        await worker.index_legacy_receipts(bot)
+        row = storage._with_connection(lambda db: dict(db.execute(
+            "SELECT index_status,index_error,index_next_at FROM private_crypto_receipts WHERE order_id=?", (old,)).fetchone()))
+        self.assertEqual(row["index_status"], "retry")
+        self.assertEqual(row["index_error"], "RuntimeError")
+        self.assertGreater(row["index_next_at"], 0)
+        await worker.index_legacy_receipts(bot)
+        self.assertEqual(bot.download.await_count, 1)
+        new = (await crypto.create_order(102, self.tariff["tariff_id"], "USDT", "TRC20", "wallet"))["order_id"]
+        await crypto.accept_receipt(new, 102, "new", "new-id", "b"*64, "document")
+
+    async def test_admin_notified_when_invite_fails_then_user_recovers(self):
+        from unittest.mock import AsyncMock, patch
+        from service import crypto_worker as worker
+        oid = (await crypto.create_order(101, self.tariff["tariff_id"], "USDT", "TRC20", "wallet"))["order_id"]
+        await crypto.accept_receipt(oid, 101, "doc", "unique", "c"*64, "document")
+        bot = AsyncMock()
+        invite = AsyncMock(side_effect=[RuntimeError("unavailable"), "https://t.me/+test"])
+        with patch.object(worker, "ADMINS", [900]), patch.object(worker.subscriptions, "create_invite_link", invite):
+            await worker.process_crypto_notifications(bot)
+            self.assertTrue(await crypto.admin_received(oid, 900))
+            self.assertIn("ожидает", bot.send_document.await_args.kwargs["caption"])
+            expiry = (await storage.get_subscription(101))["expires_at"]
+            storage._with_connection(lambda db: db.execute(
+                "UPDATE private_crypto_receipts SET invite_next_at=0 WHERE order_id=?", (oid,)))
+            await worker.process_crypto_notifications(bot)
+            self.assertEqual((await storage.get_subscription(101))["expires_at"], expiry)
+            self.assertEqual(bot.send_document.await_count, 1)
+            self.assertEqual(bot.send_message.await_count, 1)
+
+    async def test_worker_starts_wakes_and_stops(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from service import crypto_worker as worker
+        instance = worker.CryptoWorker()
+        process = AsyncMock()
+        with patch.object(worker, "process_crypto_notifications", process):
+            await instance.start(AsyncMock())
+            await asyncio.sleep(0)
+            await instance.start(AsyncMock())
+            instance.wake()
+            await asyncio.sleep(0.01)
+            await instance.stop()
+        self.assertGreaterEqual(process.await_count, 2)
+        self.assertIsNone(instance._task)

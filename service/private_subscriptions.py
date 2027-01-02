@@ -1280,11 +1280,6 @@ class PrivateSubscriptionService:
                     "YooKassa private payment recovery cycle failed"
                 )
             try:
-                from handlers.crypto import process_crypto_notifications
-                await process_crypto_notifications(bot)
-            except Exception:
-                logging.exception("Crypto processing cycle failed")
-            try:
                 await self.process_due_subscription_reminders(bot)
             except Exception:
                 logging.exception("Subscription reminder cycle failed")

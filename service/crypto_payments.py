@@ -69,6 +69,13 @@ def migrate(connection):
     for name, definition in {
         "content_sha256": "TEXT",
         "hash_checked": "INTEGER NOT NULL DEFAULT 0",
+        "index_status": "TEXT NOT NULL DEFAULT 'pending'",
+        "index_error": "TEXT",
+        "index_next_at": "REAL NOT NULL DEFAULT 0",
+        "index_attempts": "INTEGER NOT NULL DEFAULT 0",
+        "invite_next_at": "REAL NOT NULL DEFAULT 0",
+        "invite_attempts": "INTEGER NOT NULL DEFAULT 0",
+        "invite_abandoned": "INTEGER NOT NULL DEFAULT 0",
         "media_type": "TEXT NOT NULL DEFAULT 'photo'",
         "invite_link": "TEXT",
         "lease_token": "TEXT",
@@ -124,7 +131,8 @@ async def create_order(user_id, tariff_id, currency, network, wallet):
 async def get_order(order_id, user_id):
     def operation(db):
         row = db.execute("""SELECT o.*,r.file_id,r.file_unique_id,r.network,r.wallet,r.currency AS coin,
-            r.admin_sent,r.user_sent,r.media_type,r.invite_link,r.access_until,r.access_snapshot_set FROM private_orders o JOIN private_crypto_receipts r USING(order_id)
+            r.admin_sent,r.user_sent,r.media_type,r.invite_link,r.access_until,r.access_snapshot_set,
+            r.invite_next_at,r.invite_attempts,r.invite_abandoned FROM private_orders o JOIN private_crypto_receipts r USING(order_id)
             WHERE o.order_id=? AND o.user_id=? AND o.currency='CRYPTO'""", (order_id,user_id)).fetchone()
         return dict(row) if row else None
     return await asyncio.to_thread(storage._with_connection, operation)
@@ -141,10 +149,7 @@ async def accept_receipt(order_id, user_id, file_id, unique_id, content_sha256, 
                 WHERE o.order_id=? AND o.user_id=? AND o.currency='CRYPTO'""", (order_id,user_id)).fetchone()
             if not row or row["status"] != "pending":
                 raise ValueError("Заказ уже обработан или недоступен.")
-            if db.execute("""SELECT 1 FROM private_crypto_receipts
-                    WHERE file_id<>'' AND hash_checked=0 LIMIT 1""").fetchone():
-                raise LegacyReceiptsPending()
-            db.execute("UPDATE private_crypto_receipts SET file_id=?,file_unique_id=?,content_sha256=?,media_type=?,hash_checked=1 WHERE order_id=?",
+            db.execute("UPDATE private_crypto_receipts SET file_id=?,file_unique_id=?,content_sha256=?,media_type=?,hash_checked=1,index_status='indexed' WHERE order_id=?",
                        (file_id,unique_id,content_sha256,media_type,order_id))
             # The worker settles this persisted receipt after a restart as well.
             db.execute("DELETE FROM private_crypto_waiting WHERE user_id=? AND order_id=?", (user_id, order_id))
@@ -174,9 +179,11 @@ async def settle(order_id, user_id):
 async def pending_orders():
     return await asyncio.to_thread(storage._with_connection, lambda db: [
         dict(r) for r in db.execute("""SELECT o.*,r.file_id,r.file_unique_id,r.currency AS coin,
-            r.network,r.media_type,r.invite_link,r.access_until,r.access_snapshot_set,r.admin_sent,r.user_sent,r.media_type,r.invite_link,r.access_until,r.access_snapshot_set FROM private_orders o JOIN private_crypto_receipts r USING(order_id)
+            r.network,r.media_type,r.invite_link,r.access_until,r.access_snapshot_set,r.admin_sent,r.user_sent,r.invite_next_at,r.invite_attempts,r.invite_abandoned FROM private_orders o JOIN private_crypto_receipts r USING(order_id)
             WHERE o.currency='CRYPTO' AND (o.status='receipt_ready' OR
-            (o.status='paid' AND (r.admin_sent=0 OR r.user_sent=0)))""")
+            (o.status='paid' AND (r.admin_sent=0 OR (r.user_sent=0 AND r.invite_abandoned=0 AND NOT EXISTS (
+                SELECT 1 FROM private_crypto_outbox b WHERE b.order_id=o.order_id
+                AND b.recipient='user' AND b.state='uncertain')))))""")
     ])
 
 
@@ -315,14 +322,11 @@ async def delivery_state(order_id, recipient):
     return await asyncio.to_thread(storage._with_connection, operation)
 
 
-class LegacyReceiptsPending(Exception):
-    """Historical receipts must be indexed before accepting new ones."""
-
-
 async def legacy_receipts():
     return await asyncio.to_thread(storage._with_connection, lambda db: [
         dict(r) for r in db.execute("""SELECT order_id,file_id FROM private_crypto_receipts
-            WHERE file_id<>'' AND hash_checked=0 LIMIT 5""")
+            WHERE file_id<>'' AND hash_checked=0 AND index_next_at<=strftime('%s','now')
+            ORDER BY index_next_at LIMIT 5""")
     ])
 
 
@@ -334,12 +338,29 @@ async def index_legacy_receipt(order_id, digest):
                 WHERE content_sha256=?""", (digest,)).fetchone()
             if existing and existing[0] != order_id:
                 # Historical duplicates are retained without changing their orders.
-                db.execute("UPDATE private_crypto_receipts SET hash_checked=1 WHERE order_id=?", (order_id,))
+                db.execute("UPDATE private_crypto_receipts SET hash_checked=1,index_status='indexed',index_error=NULL WHERE order_id=?", (order_id,))
             else:
-                db.execute("""UPDATE private_crypto_receipts SET content_sha256=?,hash_checked=1
+                db.execute("""UPDATE private_crypto_receipts SET content_sha256=?,hash_checked=1,index_status='indexed',index_error=NULL
                     WHERE order_id=? AND hash_checked=0""", (digest, order_id))
             db.commit()
         except BaseException:
             db.rollback()
             raise
+    await asyncio.to_thread(storage._with_connection, operation)
+
+
+async def record_index_failure(order_id, error):
+    def operation(db):
+        db.execute("""UPDATE private_crypto_receipts SET index_status='retry',
+            index_error=?,index_attempts=index_attempts+1,
+            index_next_at=? + MIN(86400, 60 * (1 << MIN(index_attempts, 10)))
+            WHERE order_id=? AND hash_checked=0""", (error, time.time(), order_id))
+    await asyncio.to_thread(storage._with_connection, operation)
+
+async def defer_invite(order_id, token, *, abandoned=False):
+    def operation(db):
+        db.execute("""UPDATE private_crypto_receipts SET invite_attempts=invite_attempts+1,
+            invite_next_at=? + MIN(3600, 15 * (1 << MIN(invite_attempts, 8))),
+            invite_abandoned=? WHERE order_id=? AND lease_token=?""",
+            (time.time(), int(abandoned), order_id, token))
     await asyncio.to_thread(storage._with_connection, operation)

@@ -6,6 +6,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
 
 from config import BOT_TOKEN
+from service.crypto_worker import crypto_worker
 from handlers.join_request import router as join_router
 from handlers.crypto import router as crypto_router
 from handlers.private_admin import router as private_admin_router
@@ -68,6 +69,7 @@ async def main() -> None:
     except Exception:
         logging.exception("Could not replay pending payment events at startup")
     await private_subscription_service.start(bot)
+    await crypto_worker.start(bot)
 
     try:
         allowed_updates = set(dispatcher.resolve_used_update_types())
@@ -80,6 +82,7 @@ async def main() -> None:
             handle_as_tasks=False,
         )
     finally:
+        await crypto_worker.stop()
         await private_subscription_service.stop()
         await bot.session.close()
 
