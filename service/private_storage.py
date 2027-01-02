@@ -22,7 +22,7 @@ LIFETIME_SCHEMA_MIGRATION_VERSION = "1"
 PAYMENT_PROVIDER_SCHEMA_MIGRATION_KEY = "private_payment_provider_schema_version"
 PAYMENT_PROVIDER_SCHEMA_MIGRATION_VERSION = "1"
 TARIFF_EDITABLE_FIELDS = frozenset(
-    {"name_ru", "name_en", "price_rub", "duration_days", "sort_order"}
+    {"name_ru", "name_en", "price_rub", "price_crypto", "duration_days", "sort_order"}
 )
 
 
@@ -808,6 +808,9 @@ async def initialize_private_storage() -> None:
                     )
             _migrate_payment_provider_schema(connection)
             _migrate_private_payment_notification_schema(connection)
+            from service.crypto_payments import migrate
+
+            migrate(connection)
             invite_link_columns = {
                 row["name"]
                 for row in connection.execute(
@@ -1122,6 +1125,9 @@ def _validate_field(field: str, value: Any) -> Any:
     if field in {"name_ru", "name_en"}:
         language_label = "на русском" if field == "name_ru" else "на английском"
         return _validate_name(value, language_label)
+    if field == "price_crypto":
+        from service.crypto_payments import parse_amount
+        return None if value is None else parse_amount(value)
     if field == "price_rub":
         _validate_price_rub(value)
     elif field == "duration_days":
@@ -1712,7 +1718,7 @@ async def _settle_private_order(
     paid_at: datetime | None,
     require_bound_payment: bool,
 ) -> dict[str, Any]:
-    if amount_column not in {"amount_stars", "amount_rub"}:
+    if amount_column not in {"amount_stars", "amount_rub", "amount_crypto"}:
         raise ValueError("Unsupported order amount column")
     if payment_column not in {"payment_charge_id", "payment_id"}:
         raise ValueError("Unsupported payment reference column")
@@ -1896,6 +1902,12 @@ async def _settle_private_order(
                 "SELECT * FROM private_subscriptions WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
+            if currency == "CRYPTO" and subscription is not None:
+                connection.execute(
+                    """UPDATE private_crypto_receipts SET access_until=?, access_snapshot_set=1
+                    WHERE order_id=? AND access_snapshot_set=0""",
+                    (subscription["expires_at"], order_id),
+                )
             connection.commit()
             return {
                 "accepted": True,
@@ -2651,11 +2663,18 @@ async def list_payment_history(
             SELECT o.*, u.username, u.display_name,
                    n.status AS notification_status,
                    n.attempts AS notification_attempts,
-                   n.last_error AS notification_error
+                   n.last_error AS notification_error,
+                   r.currency AS crypto_coin,
+                   EXISTS(
+                       SELECT 1 FROM private_crypto_outbox b
+                       WHERE b.order_id = o.order_id
+                         AND b.state = 'uncertain'
+                   ) AS crypto_delivery_uncertain
             FROM private_orders o
             LEFT JOIN private_users u ON u.user_id = o.user_id
             LEFT JOIN private_payment_notifications n
                 ON n.order_id = o.order_id
+            LEFT JOIN private_crypto_receipts r ON r.order_id = o.order_id
             ORDER BY o.created_at DESC, o.order_id DESC
             LIMIT ?
             OFFSET ?

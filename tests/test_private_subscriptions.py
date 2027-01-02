@@ -802,7 +802,7 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await private_storage.has_confirmed_age(user_id))
         self.assertEqual(
             age_callback.message.answer.await_args.args[0],
-            "There are no available plans right now. Please try later.",
+            "Choose a payment method",
         )
 
     async def test_subscription_renew_button_opens_existing_tariff_screen(self):
@@ -812,15 +812,14 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             message=SimpleNamespace(),
             answer=AsyncMock(),
         )
-        with patch.object(
-            private_user,
-            "_show_format",
+        with patch(
+            "handlers.crypto.show_methods",
             new_callable=AsyncMock,
-        ) as show_format:
+        ) as show_methods:
             await private_user.renew_subscription(callback)
 
         callback.answer.assert_awaited_once_with()
-        show_format.assert_awaited_once_with(callback.message, "en", user_id)
+        show_methods.assert_awaited_once_with(callback.message, "en")
 
     async def test_age_callback_without_language_does_not_confirm_age(self):
         user_id = 19

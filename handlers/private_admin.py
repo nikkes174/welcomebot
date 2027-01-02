@@ -25,6 +25,7 @@ EDITABLE_FIELDS = {
     "name_ru": "Название на русском",
     "name_en": "Название на английском",
     "price_rub": "Стоимость в рублях",
+    "price_crypto": "Стоимость в криптовалюте",
     "term": "Тип и длительность доступа",
     "sort_order": "Порядок отображения",
 }
@@ -41,6 +42,7 @@ PAYMENT_STATUS_NAMES = {
     "canceled": "Отменён",
     "failed": "Не прошёл",
     "review": "Требует проверки",
+    "receipt_ready": "Чек получен, активация ожидается",
 }
 PAYMENT_NOTIFICATION_STATUS_NAMES = {
     "pending": "Ожидает отправки",
@@ -197,6 +199,7 @@ async def _show_tariff(message: types.Message, tariff_id: int) -> None:
         f"<b>{escape(tariff['name_ru'])}</b>\n"
         f"Название EN: {escape(tariff['name_en'])}\n"
         f"Стоимость: {price}\n"
+        f"Криптовалюта: {escape(tariff.get('price_crypto') or 'Не задана')}\n"
         f"Доступ: {duration}\n"
         f"Порядок: {tariff['sort_order']}\n"
         f"Статус: {status}",
@@ -760,22 +763,36 @@ async def payment_history(callback: types.CallbackQuery) -> None:
             if row["is_lifetime"]
             else f"{row['duration_days']} дн."
         )
-        amount = (
-            format_rubles(row["amount_rub"])
-            if row["amount_rub"] is not None
-            else f"{row['amount_stars']} XTR"
-        )
+        if row["currency"] == "CRYPTO":
+            amount = f"{row['amount_crypto']} {row['crypto_coin'] or '—'}"
+            method = "Криптовалюта"
+            status = (
+                "Доступ активирован, чек получен; поступление средств не проверено"
+                if row["status"] == "paid"
+                else PAYMENT_STATUS_NAMES.get(row["status"], row["status"])
+            )
+        elif row["currency"] == "RUB":
+            amount = format_rubles(row["amount_rub"])
+            method = "СБП / ЮКасса"
+            status = PAYMENT_STATUS_NAMES.get(row["status"], row["status"])
+        else:
+            amount = f"{row['amount_stars']} XTR"
+            method = "Telegram Stars (архив)"
+            status = PAYMENT_STATUS_NAMES.get(row["status"], row["status"])
         details = [
             _person_label(row),
             f"Тариф: {row['tariff_name_ru']}",
             f"Стоимость: {amount}",
+            f"Способ оплаты: {method}",
             f"Длительность: {duration}",
-            (
-                "Статус: "
-                f"{PAYMENT_STATUS_NAMES.get(row['status'], row['status'])}"
-            ),
-            f"Дата оплаты: {paid_at}",
+            f"Статус: {status}",
         ]
+        if row.get("crypto_delivery_uncertain"):
+            details.append(
+                "Доставка в Telegram не подтверждена. "
+                "Проверь вручную перед повторной отправкой."
+            )
+        details.append(f"Дата оплаты: {paid_at}")
         notification_status = row.get("notification_status")
         if notification_status:
             notification_status_name = PAYMENT_NOTIFICATION_STATUS_NAMES.get(

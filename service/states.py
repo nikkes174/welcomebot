@@ -22,3 +22,12 @@ class PrivateAdminState(StatesGroup):
     waiting_for_tariff = State()
     waiting_for_tariff_field = State()
     waiting_for_photo = State()
+
+
+class CryptoState(StatesGroup):
+    waiting_for_receipt = State()
+
+
+class CryptoAdminState(StatesGroup):
+    waiting_for_currency = State()
+    waiting_for_network = State()
