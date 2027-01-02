@@ -38,11 +38,11 @@ async def crypto_settings():
 
 @router.callback_query(F.data.in_({"method:rub", "method:crypto"}))
 async def select_method(callback: types.CallbackQuery):
-    from handlers.private_user import _require_age, _show_format
+    from handlers.private_user import _answer_callback, _require_age, _show_format
     allowed, lang = await _require_age(callback)
     if not allowed:
         return
-    await callback.answer()
+    await _answer_callback(callback)
     if callback.data == "method:rub":
         await _show_format(callback.message, lang, callback.from_user.id)
         return
@@ -63,19 +63,19 @@ async def select_method(callback: types.CallbackQuery):
 
 @router.callback_query(F.data.startswith("crypto:buy:"))
 async def buy_crypto(callback: types.CallbackQuery):
-    from handlers.private_user import _require_age
+    from handlers.private_user import _answer_callback, _require_age
     allowed, lang = await _require_age(callback)
     if not allowed:
         return
+    await _answer_callback(callback)
     try:
         tariff_id = int(callback.data.rsplit(":", 1)[1])
         coin, network = await crypto_settings()
         await subscriptions.check_channel_access(callback.bot)
         order = await crypto.create_order(callback.from_user.id, tariff_id, coin, network, WALLET_NUMBER)
     except (ValueError, RuntimeError):
-        await callback.answer(tr(lang, "Тариф или способ оплаты недоступен.", "Tariff or payment method unavailable."), show_alert=True)
+        await callback.message.answer(tr(lang, "Тариф или способ оплаты недоступен.", "Tariff or payment method unavailable."))
         return
-    await callback.answer()
     await callback.message.answer(
         tr(lang, "Для оплаты подписки переведи указанную сумму на кошелёк.",
            "To pay for your subscription, transfer the amount to the wallet.") +
@@ -88,19 +88,19 @@ async def buy_crypto(callback: types.CallbackQuery):
 
 @router.callback_query(F.data.startswith("crypto:paid:"))
 async def crypto_paid(callback: types.CallbackQuery):
-    from handlers.private_user import _require_age
+    from handlers.private_user import _answer_callback, _require_age
     allowed, lang = await _require_age(callback)
     if not allowed:
         return
+    await _answer_callback(callback)
     oid = callback.data.rsplit(":", 1)[1]
     order = await crypto.get_order(oid, callback.from_user.id)
     if not order or order["status"] != "pending":
-        await callback.answer(tr(lang, "Заказ недоступен.", "Order unavailable."), show_alert=True)
+        await callback.message.answer(tr(lang, "Заказ недоступен.", "Order unavailable."))
         return
     if not await crypto.wait_for_receipt(oid, callback.from_user.id):
-        await callback.answer(tr(lang, "Заказ недоступен.", "Order unavailable."), show_alert=True)
+        await callback.message.answer(tr(lang, "Заказ недоступен.", "Order unavailable."))
         return
-    await callback.answer()
     await callback.message.answer(tr(lang, "Прикрепи скриншот подтверждения оплаты.", "Attach a screenshot of the payment receipt."))
 
 

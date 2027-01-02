@@ -181,17 +181,15 @@ class PrivateSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(language_buttons[0].callback_data, "language:ru")
 
         russian = age_confirmation_keyboard("ru").inline_keyboard
-        self.assertEqual(russian[0][0].text, "Мне есть 18")
+        self.assertEqual(russian[0][0].text, "✅ Мне есть 18")
         self.assertEqual(
             russian[0][0].icon_custom_emoji_id,
             "5353015915090811666",
         )
-        self.assertEqual(russian[1][0].text, "\u2063")
-        self.assertEqual(russian[1][0].callback_data, "age:secondary")
-        self.assertEqual(
-            russian[1][0].icon_custom_emoji_id,
-            "5217877998937595307",
-        )
+        self.assertEqual(len(russian), 1)
+        self.assertEqual(len(russian[0]), 1)
+        self.assertEqual(russian[0][0].callback_data, "age:confirm")
+        self.assertEqual(russian[0][0].style, "success")
         self.assertEqual(
             age_confirmation_keyboard("en").inline_keyboard[0][0].text,
             "I'm 18 or older",

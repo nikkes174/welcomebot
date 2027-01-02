@@ -4,7 +4,7 @@ import logging
 from datetime import datetime
 
 from aiogram import F, Router, types
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 
 from config import PAYMENT_SUPPORT_CONTACT
@@ -272,14 +272,31 @@ async def age_secondary_action(callback: types.CallbackQuery) -> None:
     await callback.answer()
 
 
+async def _answer_callback(
+    callback: types.CallbackQuery, text: str | None = None, *, show_alert: bool = False
+) -> bool:
+    try:
+        if text is None and not show_alert:
+            await callback.answer()
+        else:
+            await callback.answer(text, show_alert=show_alert)
+    except TelegramBadRequest as exc:
+        message = exc.message.lower()
+        if "query is too old" not in message and "query id is invalid" not in message:
+            raise
+        logging.info("Callback query expired or is invalid: %s", callback.id)
+        return False
+    return True
+
+
 async def _require_age(callback: types.CallbackQuery) -> tuple[bool, str]:
     user = await private_storage.get_user(callback.from_user.id)
     language = user["language"] if user else "ru"
     if user is None or not user.get("age_confirmed_at"):
-        await callback.answer(
-            _text(language, "checkout_error"),
-            show_alert=True,
-        )
+        error = _text(language, "checkout_error")
+        answered = await _answer_callback(callback, error, show_alert=True)
+        if not answered and isinstance(callback.message, types.Message):
+            await callback.message.answer(error)
         return False, language
     return True, language
 
@@ -314,8 +331,8 @@ async def buy_tariff(callback: types.CallbackQuery) -> None:
     allowed, language = await _require_age(callback)
     if not allowed:
         return
+    await _answer_callback(callback)
     if await private_storage.has_lifetime_subscription(callback.from_user.id):
-        await callback.answer()
         await _show_format(
             callback.message,
             language,
@@ -328,10 +345,8 @@ async def buy_tariff(callback: types.CallbackQuery) -> None:
     except (ValueError, IndexError):
         tariff = None
     if tariff is None or not tariff["is_active"]:
-        await callback.answer(_text(language, "unavailable"), show_alert=True)
+        await callback.message.answer(_text(language, "unavailable"))
         return
-
-    await callback.answer()
     try:
         await private_subscription_service.check_channel_access(callback.bot)
         result = await private_subscription_service.create_yookassa_order(
@@ -375,13 +390,11 @@ async def check_private_payment(callback: types.CallbackQuery) -> None:
     allowed, language = await _require_age(callback)
     if not allowed:
         return
+    await _answer_callback(callback)
     try:
         order_id = (callback.data or "").rsplit(":", 1)[1]
     except IndexError:
-        await callback.answer(
-            _text(language, "payment_unverified"),
-            show_alert=True,
-        )
+        await callback.message.answer(_text(language, "payment_unverified"))
         return
     try:
         result = await private_subscription_service.check_yookassa_payment(
@@ -394,35 +407,22 @@ async def check_private_payment(callback: types.CallbackQuery) -> None:
             "Could not check YooKassa payment for user %s",
             callback.from_user.id,
         )
-        await callback.answer(_text(language, "payment_error"), show_alert=True)
+        await callback.message.answer(_text(language, "payment_error"))
         return
 
     status = result.get("status")
     if status == "paid":
-        await callback.answer()
         await private_subscription_service.process_pending_payment_notifications(
             callback.bot
         )
     elif status == "canceled":
-        await callback.answer(
-            _text(language, "payment_canceled"),
-            show_alert=True,
-        )
+        await callback.message.answer(_text(language, "payment_canceled"))
     elif status in {"pending", "waiting_for_capture", "creating"}:
-        await callback.answer(
-            _text(language, "payment_pending"),
-            show_alert=True,
-        )
+        await callback.message.answer(_text(language, "payment_pending"))
     elif status == "review":
-        await callback.answer(
-            _text(language, "payment_review"),
-            show_alert=True,
-        )
+        await callback.message.answer(_text(language, "payment_review"))
     else:
-        await callback.answer(
-            _text(language, "payment_unverified"),
-            show_alert=True,
-        )
+        await callback.message.answer(_text(language, "payment_unverified"))
 
 
 def _truncate(value: str, max_length: int) -> str:
@@ -567,6 +567,7 @@ async def get_subscription_link(callback: types.CallbackQuery) -> None:
     allowed, language = await _require_age(callback)
     if not allowed:
         return
+    await _answer_callback(callback)
     try:
         link = await private_subscription_service.create_invite_link(
             callback.bot,
@@ -581,7 +582,6 @@ async def get_subscription_link(callback: types.CallbackQuery) -> None:
             callback.from_user.id,
         )
         link = None
-    await callback.answer()
     if link is None:
         if not await private_storage.has_valid_subscription(
             callback.from_user.id
@@ -603,6 +603,6 @@ async def renew_subscription(callback: types.CallbackQuery) -> None:
     allowed, language = await _require_age(callback)
     if not allowed:
         return
-    await callback.answer()
+    await _answer_callback(callback)
     from handlers.crypto import show_methods
     await show_methods(callback.message, language)
