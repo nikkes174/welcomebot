@@ -24,18 +24,13 @@ def language_keyboard() -> InlineKeyboardMarkup:
 
 def age_confirmation_keyboard(language: str) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    label = "Мне есть 18" if language == "ru" else "I'm 18 or older"
+    label = "✅ Мне есть 18" if language == "ru" else "I'm 18 or older"
     builder.add(
         InlineKeyboardButton(
             text=label,
             callback_data="age:confirm",
             icon_custom_emoji_id="5353015915090811666",
             style="success",
-        ),
-        InlineKeyboardButton(
-            text=INVISIBLE_BUTTON_TEXT,
-            callback_data="age:secondary",
-            icon_custom_emoji_id="5217877998937595307",
         ),
     )
     builder.adjust(1, 1)
