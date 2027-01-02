@@ -995,6 +995,45 @@ class PrivateSubscriptionService:
                         order_id,
                         error_reason,
                     )
+        try:
+            await self.process_admin_payment_notifications(bot)
+        except Exception:
+            logging.exception("Could not process admin payment notifications")
+        return sent
+
+    async def process_admin_payment_notifications(self, bot: Bot) -> int:
+        sent = 0
+        for row in await private_storage.due_admin_payment_notifications():
+            order_id, admin_id = row["order_id"], row["admin_id"]
+            claimed = await private_storage.claim_admin_payment_notification(order_id, admin_id)
+            if not claimed:
+                continue
+            period = "Бессрочно" if claimed["is_lifetime"] else f"{claimed['duration_days']} дней"
+            text = (
+                "💰 Успешная оплата\n\n"
+                f"Пользователь: {claimed['user_label']}\n"
+                f"Telegram ID: {claimed['user_id']}\n"
+                f"Период: {period}"
+            )
+            try:
+                await bot.send_message(admin_id, text, parse_mode=None)
+            except TelegramRetryAfter as exc:
+                await private_storage.finish_admin_payment_notification(
+                    order_id, admin_id, "pending", type(exc).__name__, exc.retry_after + 1
+                )
+            except TelegramAPIError as exc:
+                status = "uncertain" if isinstance(exc, (TelegramNetworkError, TelegramServerError)) else "failed"
+                await private_storage.finish_admin_payment_notification(
+                    order_id, admin_id, status, type(exc).__name__
+                )
+            except Exception as exc:
+                await private_storage.finish_admin_payment_notification(
+                    order_id, admin_id, "uncertain", type(exc).__name__
+                )
+                logging.exception("Admin payment notification outcome unknown for %s", order_id)
+            else:
+                await private_storage.finish_admin_payment_notification(order_id, admin_id, "sent")
+                sent += 1
         return sent
 
     async def create_invite_link(self, bot: Bot, user_id: int) -> str | None:
@@ -1351,6 +1390,7 @@ class PrivateSubscriptionService:
                 "restart because delivery outcomes were unknown",
                 unresolved,
             )
+        await private_storage.recover_admin_payment_notifications()
         recovered_notifications = (
             await private_storage.recover_inflight_private_payment_notifications()
         )

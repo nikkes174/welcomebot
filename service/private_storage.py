@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from config import PROTOCOL_DB_PATH
+from config import ADMINS, PROTOCOL_DB_PATH
 
 
 MAX_TARIFF_PRICE_RUB = 1_000_000_000
@@ -773,6 +773,24 @@ async def initialize_private_storage() -> None:
             );
             CREATE INDEX IF NOT EXISTS ix_private_payment_notifications_due
             ON private_payment_notifications(status, next_attempt_at);
+
+            CREATE TABLE IF NOT EXISTS private_admin_payment_notifications (
+                order_id TEXT NOT NULL,
+                admin_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                user_label TEXT NOT NULL,
+                duration_days INTEGER,
+                is_lifetime INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','sending','sent','failed','uncertain')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                last_error TEXT,
+                PRIMARY KEY (order_id, admin_id)
+            );
+            CREATE INDEX IF NOT EXISTS ix_private_admin_payment_due
+            ON private_admin_payment_notifications(status, next_attempt_at);
+
 
             CREATE TABLE IF NOT EXISTS private_settings (
                 setting_key TEXT PRIMARY KEY,
@@ -1876,6 +1894,20 @@ async def _settle_private_order(
                     )
 
             if currency == "RUB":
+                person = connection.execute(
+                    "SELECT username, display_name FROM private_users WHERE user_id=?",
+                    (user_id,),
+                ).fetchone()
+                label = ("@" + person["username"].lstrip("@") if person["username"]
+                         else person["display_name"] or str(user_id))
+                for admin_id in set(ADMINS):
+                    connection.execute(
+                        """INSERT INTO private_admin_payment_notifications
+                        (order_id,admin_id,user_id,user_label,duration_days,is_lifetime,next_attempt_at)
+                        VALUES (?,?,?,?,?,?,?) ON CONFLICT(order_id,admin_id) DO NOTHING""",
+                        (order_id, admin_id, user_id, label, order["duration_days"],
+                         order["is_lifetime"], paid_at_text),
+                    )
                 connection.execute(
                     """
                     INSERT INTO private_payment_notifications (
@@ -2704,3 +2736,50 @@ async def list_payment_history(
         return result
 
     return await asyncio.to_thread(_with_connection, operation)
+
+
+async def due_admin_payment_notifications():
+    now = _timestamp()
+    return await asyncio.to_thread(_with_connection, lambda db: [
+        dict(row) for row in db.execute(
+            """SELECT * FROM private_admin_payment_notifications
+            WHERE status='pending' AND next_attempt_at<=?
+            ORDER BY next_attempt_at,order_id,admin_id LIMIT 100""", (now,))
+    ])
+
+
+async def claim_admin_payment_notification(order_id, admin_id):
+    def operation(db):
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            changed = db.execute(
+                """UPDATE private_admin_payment_notifications SET status='sending',attempts=attempts+1
+                WHERE order_id=? AND admin_id=? AND status='pending' AND next_attempt_at<=?""",
+                (order_id, admin_id, _timestamp())).rowcount
+            row = db.execute(
+                "SELECT * FROM private_admin_payment_notifications WHERE order_id=? AND admin_id=?",
+                (order_id, admin_id)).fetchone() if changed else None
+            db.commit()
+            return _row_dict(row)
+        except BaseException:
+            db.rollback()
+            raise
+    return await asyncio.to_thread(_with_connection, operation)
+
+
+async def finish_admin_payment_notification(order_id, admin_id, status, error=None, delay=0):
+    if status not in {'sent','pending','failed','uncertain'}:
+        raise ValueError("Invalid notification status")
+    next_at = _timestamp(_now() + timedelta(seconds=delay))
+    await asyncio.to_thread(_with_connection, lambda db: db.execute(
+        """UPDATE private_admin_payment_notifications
+        SET status=CASE WHEN ?='pending' AND attempts>=5 THEN 'failed' ELSE ? END,
+            last_error=?,next_attempt_at=?
+        WHERE order_id=? AND admin_id=? AND status='sending'""",
+        (status, status, str(error)[:500] if error else None, next_at, order_id, admin_id)))
+
+
+async def recover_admin_payment_notifications():
+    await asyncio.to_thread(_with_connection, lambda db: db.execute(
+        """UPDATE private_admin_payment_notifications SET status='uncertain',
+        last_error='Delivery outcome unknown after restart' WHERE status='sending'"""))
